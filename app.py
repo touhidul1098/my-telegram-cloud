@@ -561,45 +561,24 @@ async def _stream_msg(msg_id: int, request: Request, download: int):
         status_code = 206
     content_length = end - offset + 1
     async def stream_generator():
-        chunk_size = 512 * 1024
         bytes_sent = 0
-        cur_offset = offset
-
-        async def fetch_one(off):
-            async for c in tg_client.iter_download(msg.media, offset=off, chunk_size=chunk_size):
-                return c
-            return b""
-
-        while bytes_sent < content_length:
-            # একসাথে ২টা চাঙ্ক প্যারালালে ডাউনলোড হবে
-            c1_task = asyncio.create_task(fetch_one(cur_offset))
-            next_off = cur_offset + chunk_size
-            c2_task = asyncio.create_task(fetch_one(next_off)) if (bytes_sent + chunk_size < content_length) else None
-
-            c1 = await c1_task
-            if not c1:
-                if c2_task: c2_task.cancel()
+        # একই কানেকশনে টেলিগ্রাম থেকে টানা ডেটা আসবে, কোনো নতুন হ্যান্ডশেক হবে না
+        async for chunk in tg_client.iter_download(
+            msg.media,
+            offset=offset,
+            request_size=512 * 1024,
+            chunk_size=512 * 1024,
+        ):
+            if not chunk:
                 break
-            rem = content_length - bytes_sent
-            if len(c1) > rem:
-                yield c1[:rem]
-                if c2_task: c2_task.cancel()
+            remaining = content_length - bytes_sent
+            if remaining <= 0:
                 break
-            yield c1
-            bytes_sent += len(c1)
-            cur_offset += len(c1)
-
-            if c2_task:
-                c2 = await c2_task
-                if not c2:
-                    break
-                rem = content_length - bytes_sent
-                if len(c2) > rem:
-                    yield c2[:rem]
-                    break
-                yield c2
-                bytes_sent += len(c2)
-                cur_offset += len(c2)
+            if len(chunk) > remaining:
+                yield chunk[:remaining]
+                break
+            yield chunk
+            bytes_sent += len(chunk)
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Length": str(content_length),
