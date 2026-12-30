@@ -566,7 +566,7 @@ async def _stream_msg(msg_id: int, request: Request, download: int):
         cur_offset = offset
 
         async def fetch_one(off):
-            async for c in tg_client.iter_download(msg.media, offset=off, chunk_size=chunk_size, limit=1):
+            async for c in tg_client.iter_download(msg.media, offset=off, chunk_size=chunk_size):
                 return c
             return b""
 
