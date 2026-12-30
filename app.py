@@ -38,7 +38,8 @@ channel_cache = {
     "playlist_banners": {}, "share_links": {}, "settings": {"dl_video": True, "dl_audio": True, "dl_photo": True, "dl_file": True},
     "settings_msg_id": None, "all_cats": [], "all_exts": [], "stats": {}
 }
-CACHE_TTL = 30
+CACHE_TTL = 120
+msg_object_cache = {}
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -529,7 +530,13 @@ async def revoke_share_link(lid: str, x_api_secret: Optional[str] = Header(None)
     return {"status": "revoked", "lid": lid}
 
 async def _stream_msg(msg_id: int, request: Request, download: int):
-    msg = await tg_client.get_messages(CHANNEL_ID, ids=msg_id)
+    msg = msg_object_cache.get(msg_id)
+    if not msg:
+        msg = await tg_client.get_messages(CHANNEL_ID, ids=msg_id)
+        if msg and msg.media:
+            if len(msg_object_cache) > 150:
+                msg_object_cache.clear()
+            msg_object_cache[msg_id] = msg
     if not msg or not msg.media:
         raise HTTPException(status_code=404, detail="File not found in Telegram channel")
     file_size = msg.file.size
@@ -554,7 +561,7 @@ async def _stream_msg(msg_id: int, request: Request, download: int):
     content_length = end - offset + 1
     async def stream_generator():
         bytes_sent = 0
-        async for chunk in tg_client.iter_download(msg.media, offset=offset, chunk_size=512 * 1024):
+        async for chunk in tg_client.iter_download(msg.media, offset=offset, chunk_size=1024 * 1024):
             if not chunk: break
             remaining = content_length - bytes_sent
             if remaining <= 0: break
@@ -563,7 +570,12 @@ async def _stream_msg(msg_id: int, request: Request, download: int):
                 break
             yield chunk
             bytes_sent += len(chunk)
-    headers = {"Accept-Ranges": "bytes", "Content-Length": str(content_length), "Content-Disposition": disposition}
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(content_length),
+        "Content-Disposition": disposition,
+        "Cache-Control": "public, max-age=1800"
+    }
     if status_code == 206: headers["Content-Range"] = f"bytes {offset}-{end}/{file_size}"
     return StreamingResponse(stream_generator(), status_code=status_code, headers=headers, media_type=mime)
 
