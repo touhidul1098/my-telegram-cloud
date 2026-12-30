@@ -5,24 +5,21 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request, Query, Header, UploadFile, File, Form
-from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse
+from fastapi.responses import HTMLResponse, StreamingResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo, DocumentAttributeAudio
+from telethon.tl.types import DocumentAttributeFilename
 import uvicorn
 
 # ------------------ Configuration (Set in Render Env Vars) ------------------
 API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0"))  # e.g. -1001234567890
+CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0"))
 API_SECRET = os.environ.get("API_SECRET", "admin123")
-SESSION_STRING = os.environ.get("SESSION_STRING", "")  # Optional: Use User Session to read FULL channel history!
+SESSION_STRING = os.environ.get("SESSION_STRING", "")
 
-# ------------------ Telethon Client ------------------
-# Note: Bot accounts can read recent/posted messages. To scan OLD history effortlessly,
-# you can later add SESSION_STRING from your own account.
 if SESSION_STRING:
     tg_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 else:
@@ -39,7 +36,7 @@ async def lifespan(app: FastAPI):
     yield
     await tg_client.disconnect()
 
-app = FastAPI(title="Personal Telegram Cloud (No-JSON Edition)", lifespan=lifespan)
+app = FastAPI(title="Personal Telegram Cloud (Viewer Edition)", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -50,6 +47,11 @@ app.add_middleware(
 )
 
 # ------------------ Helpers ------------------
+TEXT_EXTS = {
+    ".txt", ".json", ".py", ".js", ".ts", ".html", ".css", ".md",
+    ".csv", ".log", ".xml", ".yaml", ".yml", ".ini", ".env", ".sh", ".sql"
+}
+
 def verify_secret(secret: Optional[str]):
     if secret != API_SECRET:
         raise HTTPException(status_code=401, detail="Invalid API_SECRET")
@@ -70,6 +72,10 @@ def detect_media_type(mime: str, ext: str) -> str:
         return "audio"
     if mime.startswith("image/") or ext in [".jpg", ".jpeg", ".png", ".webp", ".gif"]:
         return "photo"
+    if mime == "application/pdf" or ext == ".pdf":
+        return "pdf"
+    if mime.startswith("text/") or ext in TEXT_EXTS:
+        return "text"
     return "file"
 
 def get_file_name(msg) -> str:
@@ -86,10 +92,9 @@ def get_file_name(msg) -> str:
 def extract_categories(caption: str):
     if not caption:
         return []
-    # Reads hashtags like #movie #tutorial #apk from Telegram caption
     return re.findall(r"#(\w+)", caption)
 
-# ------------------ Live Channel API (Zero JSON) ------------------
+# ------------------ Live Channel API ------------------
 @app.get("/api/files")
 async def list_channel_files(
     media_type: Optional[str] = None,
@@ -99,7 +104,7 @@ async def list_channel_files(
 ):
     verify_secret(x_api_secret)
     if not CHANNEL_ID:
-        raise HTTPException(status_code=500, detail="CHANNEL_ID is not set in Environment Variables")
+        raise HTTPException(status_code=500, detail="CHANNEL_ID is not set")
 
     files = []
     all_cats = set()
@@ -120,13 +125,19 @@ async def list_channel_files(
         for c in cats:
             all_cats.add(c)
 
-        if media_type and media_type != "all" and mtype != media_type:
-            continue
+        if media_type and media_type != "all":
+            if media_type == "file" and mtype not in ["file", "pdf", "text"]:
+                continue
+            elif media_type != "file" and mtype != media_type:
+                continue
+
         if category and category != "all":
             if category == "Uncategorized" and cats:
                 continue
             elif category != "Uncategorized" and category not in cats:
                 continue
+
+        has_thumb = bool(msg.photo or (msg.document and getattr(msg.document, "thumbs", None)))
 
         files.append({
             "msg_id": msg.id,
@@ -137,7 +148,8 @@ async def list_channel_files(
             "size_bytes": size_bytes,
             "size_str": format_size(size_bytes),
             "date": msg.date.strftime("%Y-%m-%d %H:%M") if msg.date else "",
-            "caption": msg.text or ""
+            "caption": msg.text or "",
+            "has_thumb": has_thumb
         })
 
     return {
@@ -145,6 +157,25 @@ async def list_channel_files(
         "categories": sorted(list(all_cats)),
         "extensions": sorted(list(all_exts))
     }
+
+@app.get("/api/thumb/{msg_id}")
+async def get_thumbnail(msg_id: int, secret: Optional[str] = Query(None)):
+    verify_secret(secret)
+    msg = await tg_client.get_messages(CHANNEL_ID, ids=msg_id)
+    if not msg or not msg.media:
+        raise HTTPException(status_code=404, detail="No media")
+
+    data = await tg_client.download_media(msg.media, file=bytes, thumb=-1)
+    if not data:
+        data = await tg_client.download_media(msg.media, file=bytes, thumb=0)
+    if not data:
+        raise HTTPException(status_code=404, detail="No thumbnail available")
+
+    return Response(
+        content=data,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=86400"}
+    )
 
 @app.get("/api/stream/{msg_id}")
 async def stream_file(
@@ -160,8 +191,16 @@ async def stream_file(
 
     file_size = msg.file.size
     fname = get_file_name(msg)
+    ext = os.path.splitext(fname)[1].lower()
     encoded_name = quote(fname)
     mime = msg.file.mime_type or "application/octet-stream"
+
+    # Force proper MIME for browser viewing
+    if download == 0:
+        if ext == ".pdf":
+            mime = "application/pdf"
+        elif ext in TEXT_EXTS:
+            mime = "text/plain; charset=utf-8"
 
     disposition = (
         f"attachment; filename=\"{fname}\"; filename*=UTF-8''{encoded_name}"
@@ -233,7 +272,7 @@ async def delete_from_channel(msg_id: int, x_api_secret: Optional[str] = Header(
     await tg_client.delete_messages(CHANNEL_ID, msg_id)
     return {"status": "deleted"}
 
-# ------------------ Modern Dark Netflix/Drive UI ------------------
+# ------------------ Modern Dark Netflix/Drive UI with Built-in Viewer ------------------
 HTML_UI = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -244,20 +283,33 @@ HTML_UI = """<!DOCTYPE html>
   :root { --bg: #0b0d17; --card: #141827; --accent: #e50914; --text: #f3f4f6; --muted: #9ca3af; --border: #252b40; }
   * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, sans-serif; }
   body { margin: 0; background: var(--bg); color: var(--text); padding: 20px; }
-  .container { max-width: 1150px; margin: 0 auto; }
+  .container { max-width: 1180px; margin: 0 auto; }
   h1 { margin: 0 0 12px; font-size: 26px; }
   .bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 18px; }
   input, select, button { background: #0f1220; border: 1px solid var(--border); color: var(--text); padding: 10px 14px; border-radius: 8px; font-size: 14px; }
   button { background: var(--accent); border: none; font-weight: 600; cursor: pointer; }
   button:hover { opacity: 0.9; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px; margin-bottom: 20px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 16px; }
-  .file-card { background: #0f1220; border: 1px solid var(--border); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
-  .icon { font-size: 36px; text-align: center; background: #1a2035; border-radius: 10px; padding: 18px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 16px; }
+  .file-card { background: #0f1220; border: 1px solid var(--border); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
+  .thumb-box { width: 100%; height: 145px; background: #1a2035; border-radius: 9px; overflow: hidden; display: flex; align-items: center; justify-content: center; font-size: 38px; cursor: pointer; }
+  .thumb-box img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .badge { display: inline-block; background: #252b40; padding: 2px 8px; border-radius: 99px; font-size: 11px; margin-right: 4px; }
   .muted { color: var(--muted); font-size: 12px; }
   .btn-sm { padding: 6px 10px; font-size: 12px; background: #252b40; }
   .btn-del { background: #7f1d1d; }
+
+  /* Built-in File Viewer Modal */
+  .modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.88); z-index: 1000; align-items: center; justify-content: center; padding: 20px; }
+  .modal.open { display: flex; }
+  .modal-box { background: var(--card); border: 1px solid var(--border); border-radius: 14px; width: 100%; max-width: 960px; max-height: 90vh; display: flex; flex-direction: column; overflow: hidden; }
+  .modal-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--border); gap: 10px; }
+  .modal-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .modal-body { padding: 14px; overflow: auto; display: flex; justify-content: center; align-items: center; min-height: 220px; }
+  .modal-body img { max-width: 100%; max-height: 75vh; border-radius: 8px; }
+  .modal-body video { width: 100%; max-height: 75vh; border-radius: 8px; }
+  .modal-body iframe { width: 100%; height: 75vh; border: none; border-radius: 8px; background: #fff; }
+  .modal-body pre { width: 100%; max-height: 72vh; overflow: auto; background: #0b0d17; color: #e5e7eb; padding: 14px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; font-family: Consolas, monospace; font-size: 13px; margin: 0; text-align: left; }
 </style>
 </head>
 <body>
@@ -270,7 +322,7 @@ HTML_UI = """<!DOCTYPE html>
       <option value="video">Videos</option>
       <option value="audio">Audio</option>
       <option value="photo">Photos</option>
-      <option value="file">Documents/Apps</option>
+      <option value="file">Documents/Apps/Text</option>
     </select>
     <select id="catFilter" onchange="loadFiles()">
       <option value="all">All Categories</option>
@@ -293,8 +345,64 @@ HTML_UI = """<!DOCTYPE html>
   <div id="grid" class="grid"></div>
 </div>
 
+<!-- Viewer Modal -->
+<div id="viewerModal" class="modal" onclick="if(event.target===this) closeViewer()">
+  <div class="modal-box">
+    <div class="modal-head">
+      <div id="viewerTitle" class="modal-title">Preview</div>
+      <div style="display:flex;gap:8px;">
+        <a id="viewerDl" href="#" style="text-decoration:none;"><button class="btn-sm">⬇ Download</button></a>
+        <button class="btn-sm" onclick="closeViewer()">✖ Close</button>
+      </div>
+    </div>
+    <div id="viewerBody" class="modal-body"></div>
+  </div>
+</div>
+
 <script>
 const getSecret = () => document.getElementById('secret').value || localStorage.getItem('tg_cloud_secret') || '';
+
+function iconFor(type) {
+  if (type === 'video') return '🎬';
+  if (type === 'audio') return '🎵';
+  if (type === 'photo') return '🖼️';
+  if (type === 'pdf') return '📕';
+  if (type === 'text') return '📄';
+  return '📁';
+}
+
+async function openViewer(id, name, type) {
+  const s = getSecret();
+  const url = `/api/stream/${id}?download=0&secret=${encodeURIComponent(s)}`;
+  const dlUrl = `/api/stream/${id}?download=1&secret=${encodeURIComponent(s)}`;
+  document.getElementById('viewerTitle').innerText = name;
+  document.getElementById('viewerDl').href = dlUrl;
+  const body = document.getElementById('viewerBody');
+  document.getElementById('viewerModal').classList.add('open');
+
+  if (type === 'video') {
+    body.innerHTML = `<video src="${url}" controls autoplay></video>`;
+  } else if (type === 'audio') {
+    body.innerHTML = `<audio src="${url}" controls autoplay style="width:100%;"></audio>`;
+  } else if (type === 'photo') {
+    body.innerHTML = `<img src="${url}" alt="${name}">`;
+  } else if (type === 'pdf') {
+    body.innerHTML = `<iframe src="${url}"></iframe>`;
+  } else if (type === 'text') {
+    body.innerHTML = `<div class="muted">⏳ Loading file content...</div>`;
+    const r = await fetch(url);
+    const txt = await r.text();
+    const pre = document.createElement('pre');
+    pre.textContent = txt;
+    body.innerHTML = '';
+    body.appendChild(pre);
+  }
+}
+
+function closeViewer() {
+  document.getElementById('viewerModal').classList.remove('open');
+  document.getElementById('viewerBody').innerHTML = '';
+}
 
 async function loadFiles() {
   const s = getSecret();
@@ -315,16 +423,23 @@ async function loadFiles() {
 
   document.getElementById('status').innerText = `✅ Live | ${data.files.length} files`;
   document.getElementById('grid').innerHTML = data.files.map(f => {
-    const ico = f.media_type==='video'?'🎬':f.media_type==='audio'?'🎵':f.media_type==='photo'?'🖼️':'📁';
+    const ico = iconFor(f.media_type);
+    const safeName = f.name.replace(/'/g, "\\'");
+    const canView = ['video','audio','photo','pdf','text'].includes(f.media_type);
+    const viewAction = canView ? `onclick="openViewer(${f.msg_id}, '${safeName}', '${f.media_type}')"` : '';
+    const thumbHtml = f.has_thumb
+      ? `<img src="/api/thumb/${f.msg_id}?secret=${encodeURIComponent(s)}" loading="lazy" onerror="this.style.display='none'; this.parentElement.innerHTML='${ico}';">`
+      : ico;
     const badges = f.categories.length ? f.categories.map(x => `<span class="badge">#${x}</span>`).join('') : '<span class="badge">Uncategorized</span>';
+    const viewLabel = f.media_type==='video'||f.media_type==='audio' ? '▶ Play' : (f.media_type==='text' ? '📖 Read' : '👁 View');
     return `<div class="file-card">
-      <div class="icon">${ico}</div>
+      <div class="thumb-box" ${viewAction}>${thumbHtml}</div>
       <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${f.name}">${f.name}</div>
       <div class="muted">${f.size_str} • ${f.extension} • ${f.date}</div>
       <div>${badges}</div>
       <div class="bar" style="margin:6px 0 0;">
         <a href="/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}" style="text-decoration:none;"><button class="btn-sm">⬇ Download</button></a>
-        ${f.media_type==='video'||f.media_type==='audio'?`<a href="/api/stream/${f.msg_id}?download=0&secret=${encodeURIComponent(s)}" target="_blank" style="text-decoration:none;"><button class="btn-sm">▶ Play</button></a>`:''}
+        ${canView ? `<button class="btn-sm" ${viewAction}>${viewLabel}</button>` : ''}
         <button class="btn-sm btn-del" onclick="delFile(${f.msg_id})">🗑</button>
       </div>
     </div>`;
