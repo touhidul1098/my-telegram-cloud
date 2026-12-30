@@ -129,8 +129,11 @@ def get_file_name(msg) -> str:
 def extract_categories(caption: str):
     if not caption:
         return []
-    return [c for c in re.findall(r"#(\w+)", caption) if not c.startswith(("THUMB_FOR_", "SHARE_LINK_", "PL_BANNER_", "NEXUS_SETTINGS"))]
-
+    return [
+        c for c in re.findall(r"#(\w+)", caption)
+        if not c.startswith(("THUMB_", "SHARE_LINK_", "PL_BANNER_", "NEXUS_SETTINGS", "CLOUD_INDEX"))
+    ]
+    
 async def scan_channel(force: bool = False, limit: int = 500):
     now = time.time()
     if not force and channel_cache["ts"] > 0 and (now - channel_cache["ts"] < CACHE_TTL):
@@ -1101,7 +1104,10 @@ ADMIN_UI = """<!DOCTYPE html>
     <h3>📤 MULTI-FILE UPLOAD</h3>
     <input type="file" id="fileInput" multiple style="width:100%; margin-bottom:8px;">
     <input type="text" id="renameInput" placeholder="Rename (single file)" style="width:100%; margin-bottom:8px;">
-    <input type="text" id="catInput" placeholder="Tags (e.g. deathnote, golpo)" style="width:100%; margin-bottom:8px;">
+    <select id="catSelect" style="width:100%; margin-bottom:8px;">
+      <option value="">-- Select Existing Tag (Optional) --</option>
+    </select>
+    <input type="text" id="catInput" placeholder="Or type new tag(s), e.g. deathnote, movie" style="width:100%; margin-bottom:8px;">
     <button id="uploadBtn" onclick="startMultiUpload()" style="width:100%;">⬆ START UPLOAD</button>
     <div id="uploadMsg" class="muted" style="margin-top:8px;"></div>
     <div id="progressWrap" class="p-wrap"><div class="p-track"><div id="pFill" class="p-fill"></div></div></div>
@@ -1182,6 +1188,7 @@ async function loadFiles(force = false) {
   document.getElementById('catFilter').innerHTML = '<option value="all">All Categories</option>' + opts;
   document.getElementById('plShareSelect').innerHTML = opts;
   document.getElementById('plBannerSelect').innerHTML = opts;
+  document.getElementById('catSelect').innerHTML = '<option value="">-- Select Existing Tag (Optional) --</option>' + (data.categories || []).map(c => `<option value="${c}">#${c}</option>`).join('');
   if (data.settings) {
     ['dl_video','dl_audio','dl_photo','dl_file'].forEach(k => document.getElementById(k).checked = !!data.settings[k]);
   }
@@ -1264,7 +1271,12 @@ async function startMultiUpload() {
   const files = Array.from(document.getElementById('fileInput').files); if (!files.length) return;
   document.getElementById('progressWrap').classList.add('active');
   for (const f of files) {
-    const fd = new FormData(); fd.append('file', f); fd.append('categories', document.getElementById('catInput').value);
+    const fd = new FormData();
+    fd.append('file', f);
+    const selTag = document.getElementById('catSelect').value.trim();
+    const typedTag = document.getElementById('catInput').value.trim();
+    const combinedTags = [selTag, typedTag].filter(Boolean).join(',');
+    fd.append('categories', combinedTags);
     if (files.length === 1) fd.append('custom_name', document.getElementById('renameInput').value);
     document.getElementById('uploadMsg').innerText = `⏳ Uploading ${f.name}...`;
     await fetch('/api/upload', { method: 'POST', headers: { 'X-API-Secret': getSecret() }, body: fd });
