@@ -36,7 +36,7 @@ async def lifespan(app: FastAPI):
     yield
     await tg_client.disconnect()
 
-app = FastAPI(title="Personal Telegram Cloud (Viewer Edition)", lifespan=lifespan)
+app = FastAPI(title="Personal Telegram Cloud (Pro Edition)", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -195,7 +195,6 @@ async def stream_file(
     encoded_name = quote(fname)
     mime = msg.file.mime_type or "application/octet-stream"
 
-    # Force proper MIME for browser viewing
     if download == 0:
         if ext == ".pdf":
             mime = "application/pdf"
@@ -272,7 +271,7 @@ async def delete_from_channel(msg_id: int, x_api_secret: Optional[str] = Header(
     await tg_client.delete_messages(CHANNEL_ID, msg_id)
     return {"status": "deleted"}
 
-# ------------------ Modern Dark Netflix/Drive UI with Built-in Viewer ------------------
+# ------------------ Modern Dark Netflix/Drive UI ------------------
 HTML_UI = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -289,6 +288,7 @@ HTML_UI = """<!DOCTYPE html>
   input, select, button { background: #0f1220; border: 1px solid var(--border); color: var(--text); padding: 10px 14px; border-radius: 8px; font-size: 14px; }
   button { background: var(--accent); border: none; font-weight: 600; cursor: pointer; }
   button:hover { opacity: 0.9; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px; margin-bottom: 20px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 16px; }
   .file-card { background: #0f1220; border: 1px solid var(--border); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
@@ -298,6 +298,12 @@ HTML_UI = """<!DOCTYPE html>
   .muted { color: var(--muted); font-size: 12px; }
   .btn-sm { padding: 6px 10px; font-size: 12px; background: #252b40; }
   .btn-del { background: #7f1d1d; }
+
+  /* Progress Bar */
+  .progress-wrap { display: none; margin-top: 12px; }
+  .progress-wrap.active { display: block; }
+  .progress-track { width: 100%; height: 10px; background: #0b0d17; border-radius: 99px; overflow: hidden; border: 1px solid var(--border); }
+  .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #e50914, #ff4b2b); transition: width 0.2s ease; }
 
   /* Built-in File Viewer Modal */
   .modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.88); z-index: 1000; align-items: center; justify-content: center; padding: 20px; }
@@ -335,10 +341,16 @@ HTML_UI = """<!DOCTYPE html>
   <div class="card">
     <h3 style="margin-top:0;">📤 Upload Directly to Telegram (No Chunking, Up to 2GB)</h3>
     <div class="bar" style="margin-bottom:0;">
-      <input type="file" id="fileInput">
-      <input type="text" id="catInput" placeholder="Tags (e.g. movie, apk, tutorial)" style="width:250px;">
-      <button onclick="uploadFile()">Upload</button>
+      <input type="file" id="fileInput" onchange="showSelectedSize()">
+      <span id="selectedSize" class="muted" style="font-weight:600; color:#fbbf24;"></span>
+      <input type="text" id="catInput" placeholder="Tags (e.g. movie, apk, tutorial)" style="width:240px;">
+      <button id="uploadBtn" onclick="uploadFile()">Upload</button>
+      <button id="cancelBtn" class="btn-del" style="display:none;" onclick="cancelUpload()">✖ Cancel</button>
       <span id="uploadMsg" class="muted"></span>
+    </div>
+    <div id="progressWrap" class="progress-wrap">
+      <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
+      <div id="progressText" class="muted" style="margin-top:6px;">0%</div>
     </div>
   </div>
 
@@ -360,7 +372,20 @@ HTML_UI = """<!DOCTYPE html>
 </div>
 
 <script>
+let currentXhr = null;
 const getSecret = () => document.getElementById('secret').value || localStorage.getItem('tg_cloud_secret') || '';
+
+function formatBytes(b) {
+  if (b < 1024) return b + ' B';
+  if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+  if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(2) + ' MB';
+  return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+}
+
+function showSelectedSize() {
+  const file = document.getElementById('fileInput').files[0];
+  document.getElementById('selectedSize').innerText = file ? `📦 ${formatBytes(file.size)}` : '';
+}
 
 function iconFor(type) {
   if (type === 'video') return '🎬';
@@ -446,16 +471,81 @@ async function loadFiles() {
   }).join('');
 }
 
-async function uploadFile() {
+function uploadFile() {
   const file = document.getElementById('fileInput').files[0];
   if (!file) return alert('Select a file first');
+
   const fd = new FormData();
   fd.append('file', file);
   fd.append('categories', document.getElementById('catInput').value);
-  document.getElementById('uploadMsg').innerText = '⏳ Uploading to Telegram...';
-  const res = await fetch('/api/upload', { method: 'POST', headers: { 'X-API-Secret': getSecret() }, body: fd });
-  document.getElementById('uploadMsg').innerText = res.ok ? '✅ Uploaded!' : '❌ Failed';
-  loadFiles();
+
+  const uploadBtn = document.getElementById('uploadBtn');
+  const cancelBtn = document.getElementById('cancelBtn');
+  const uploadMsg = document.getElementById('uploadMsg');
+  const wrap = document.getElementById('progressWrap');
+  const fill = document.getElementById('progressFill');
+  const text = document.getElementById('progressText');
+
+  uploadBtn.disabled = true;
+  cancelBtn.style.display = 'inline-block';
+  wrap.classList.add('active');
+  fill.style.width = '0%';
+  text.innerText = '0% • Starting upload...';
+  uploadMsg.innerText = '';
+
+  currentXhr = new XMLHttpRequest();
+  currentXhr.open('POST', '/api/upload', true);
+  currentXhr.setRequestHeader('X-API-Secret', getSecret());
+
+  currentXhr.upload.onprogress = (e) => {
+    if (e.lengthComputable) {
+      const pct = Math.round((e.loaded / e.total) * 100);
+      fill.style.width = pct + '%';
+      if (pct < 100) {
+        text.innerText = `${pct}% • ${formatBytes(e.loaded)} / ${formatBytes(e.total)}`;
+      } else {
+        text.innerText = `100% • Sending to Telegram server, please wait...`;
+      }
+    }
+  };
+
+  currentXhr.onload = () => {
+    uploadBtn.disabled = false;
+    cancelBtn.style.display = 'none';
+    if (currentXhr.status >= 200 && currentXhr.status < 300) {
+      uploadMsg.innerText = '✅ Uploaded!';
+      text.innerText = 'Done!';
+      loadFiles();
+    } else {
+      uploadMsg.innerText = '❌ Upload Failed';
+      text.innerText = `Error ${currentXhr.status}`;
+    }
+    currentXhr = null;
+  };
+
+  currentXhr.onerror = () => {
+    uploadBtn.disabled = false;
+    cancelBtn.style.display = 'none';
+    uploadMsg.innerText = '❌ Network Error';
+    currentXhr = null;
+  };
+
+  currentXhr.onabort = () => {
+    uploadBtn.disabled = false;
+    cancelBtn.style.display = 'none';
+    uploadMsg.innerText = '⚠️ Upload Cancelled';
+    text.innerText = 'Cancelled';
+    fill.style.width = '0%';
+    currentXhr = null;
+  };
+
+  currentXhr.send(fd);
+}
+
+function cancelUpload() {
+  if (currentXhr) {
+    currentXhr.abort();
+  }
 }
 
 async function delFile(id) {
