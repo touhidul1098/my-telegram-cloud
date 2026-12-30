@@ -1,6 +1,7 @@
 import os
 import re
 import time
+import json
 import hmac
 import hashlib
 import uuid
@@ -29,9 +30,12 @@ if SESSION_STRING:
 else:
     tg_client = TelegramClient("bot_session", API_ID, API_HASH)
 
-# In-memory upload progress tracker & 30s channel cache
+# In-memory trackers & 30s channel cache
 upload_progress_map = {}
-channel_cache = {"ts": 0, "raw_items": [], "notes": [], "custom_thumbs": {}, "all_cats": [], "all_exts": [], "stats": {}}
+channel_cache = {
+    "ts": 0, "raw_items": [], "notes": [], "custom_thumbs": {},
+    "share_links": {}, "all_cats": [], "all_exts": [], "stats": {}
+}
 CACHE_TTL = 30
 
 @asynccontextmanager
@@ -68,16 +72,25 @@ def verify_secret(secret: Optional[str]):
     if secret != API_SECRET:
         raise HTTPException(status_code=401, detail="Invalid API_SECRET")
 
-def sign_share(msg_id: int, exp: int) -> str:
-    payload = f"{msg_id}:{exp}".encode("utf-8")
+def sign_share(lid: str, msg_id: int, exp: int) -> str:
+    payload = f"{lid}:{msg_id}:{exp}".encode("utf-8")
     return hmac.new(API_SECRET.encode("utf-8"), payload, hashlib.sha256).hexdigest()
 
-def verify_share(msg_id: int, exp: int, sig: str) -> bool:
-    expected = sign_share(msg_id, exp)
+async def verify_share_async(lid: str, msg_id: int, exp: int, sig: str) -> bool:
+    if not lid:
+        return False
+    expected = sign_share(lid, msg_id, exp)
     if not hmac.compare_digest(expected, sig or ""):
         return False
     if exp != 0 and time.time() > exp:
         return False
+    # Check if this specific link still exists in channel (not revoked)
+    await scan_channel(force=False)
+    if lid not in channel_cache["share_links"]:
+        # Double-check fresh in case cache was stale
+        await scan_channel(force=True)
+        if lid not in channel_cache["share_links"]:
+            return False
     return True
 
 def format_size(b: int) -> str:
@@ -116,14 +129,15 @@ def get_file_name(msg) -> str:
 def extract_categories(caption: str):
     if not caption:
         return []
-    return [c for c in re.findall(r"#(\w+)", caption) if not c.startswith("THUMB_FOR_")]
+    return [c for c in re.findall(r"#(\w+)", caption) if not c.startswith("THUMB_FOR_") and not c.startswith("SHARE_LINK_")]
 
 async def scan_channel(force: bool = False, limit: int = 500):
     now = time.time()
     if not force and channel_cache["ts"] > 0 and (now - channel_cache["ts"] < CACHE_TTL):
         return
 
-    custom_thumbs = {}  # target_msg_id -> [thumb_msg_ids]
+    custom_thumbs = {}
+    share_links = {}
     raw_items = []
     notes = []
     all_cats = set()
@@ -132,12 +146,28 @@ async def scan_channel(force: bool = False, limit: int = 500):
 
     async for msg in tg_client.iter_messages(CHANNEL_ID, limit=limit):
         txt = msg.text or ""
+
+        # Detect hidden named share link record
+        if txt.startswith("#SHARE_LINK_"):
+            try:
+                json_part = txt.split("\n", 1)[1]
+                data = json.loads(json_part)
+                lid = data.get("lid")
+                if lid:
+                    data["record_msg_id"] = msg.id
+                    share_links[lid] = data
+            except Exception:
+                pass
+            continue
+
+        # Detect hidden custom thumbnail messages
         m_thumb = re.search(r"#THUMB_FOR_(\d+)", txt)
         if m_thumb and msg.media:
             target_id = int(m_thumb.group(1))
             custom_thumbs.setdefault(target_id, []).append(msg.id)
             continue
 
+        # Option B: Text-only messages (Notes / Texts)
         if not msg.media or not (msg.document or msg.photo):
             if txt.strip():
                 notes.append({
@@ -192,7 +222,7 @@ async def scan_channel(force: bool = False, limit: int = 500):
     for item in raw_items:
         tlist = custom_thumbs.get(item["msg_id"])
         if tlist:
-            item["custom_thumb_id"] = tlist[0]  # newest first
+            item["custom_thumb_id"] = tlist[0]
             item["has_thumb"] = True
 
     stats["total_size_str"] = format_size(stats["total_bytes"])
@@ -201,6 +231,7 @@ async def scan_channel(force: bool = False, limit: int = 500):
         "raw_items": raw_items,
         "notes": notes,
         "custom_thumbs": custom_thumbs,
+        "share_links": share_links,
         "all_cats": sorted(list(all_cats)),
         "all_exts": sorted(list(all_exts)),
         "stats": stats
@@ -242,6 +273,7 @@ async def list_channel_files(
         "categories": channel_cache["all_cats"],
         "extensions": channel_cache["all_exts"],
         "stats": channel_cache["stats"],
+        "share_links": list(channel_cache["share_links"].values()),
         "cached_age": int(time.time() - channel_cache["ts"])
     }
 
@@ -271,33 +303,17 @@ async def edit_caption(
     return {"status": "updated", "msg_id": msg_id}
 
 @app.get("/api/thumb/{msg_id}")
-async def get_thumbnail(
-    msg_id: int,
-    secret: Optional[str] = Query(None),
-    exp: Optional[int] = Query(None),
-    sig: Optional[str] = Query(None)
-):
-    if sig is not None and exp is not None:
-        if not verify_share(msg_id, exp, sig):
-            raise HTTPException(status_code=403, detail="Access Denied")
-    else:
-        verify_secret(secret)
-
+async def get_thumbnail(msg_id: int, secret: Optional[str] = Query(None)):
+    verify_secret(secret)
     msg = await tg_client.get_messages(CHANNEL_ID, ids=msg_id)
     if not msg or not msg.media:
         raise HTTPException(status_code=404, detail="No media")
-
     data = await tg_client.download_media(msg.media, file=bytes, thumb=-1)
     if not data:
         data = await tg_client.download_media(msg.media, file=bytes, thumb=0)
     if not data:
         raise HTTPException(status_code=404, detail="No thumbnail available")
-
-    return Response(
-        content=data,
-        media_type="image/jpeg",
-        headers={"Cache-Control": "public, max-age=86400"}
-    )
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
 
 @app.post("/api/thumb/{target_msg_id}")
 async def upload_custom_thumbnail(
@@ -306,25 +322,18 @@ async def upload_custom_thumbnail(
     x_api_secret: Optional[str] = Header(None)
 ):
     verify_secret(x_api_secret)
-    # Auto-delete old custom thumbnails for this message
     old_thumbs = channel_cache.get("custom_thumbs", {}).get(target_msg_id, [])
     if old_thumbs:
         try:
             await tg_client.delete_messages(CHANNEL_ID, old_thumbs)
         except Exception:
             pass
-
     temp_path = f"/tmp/thumb_{target_msg_id}_{uuid.uuid4().hex}.jpg"
     try:
         content = await thumb.read()
         with open(temp_path, "wb") as f:
             f.write(content)
-        msg = await tg_client.send_file(
-            CHANNEL_ID,
-            temp_path,
-            caption=f"#THUMB_FOR_{target_msg_id}",
-            force_document=False
-        )
+        msg = await tg_client.send_file(CHANNEL_ID, temp_path, caption=f"#THUMB_FOR_{target_msg_id}", force_document=False)
         invalidate_cache()
         return {"status": "ok", "thumb_msg_id": msg.id, "target_msg_id": target_msg_id}
     finally:
@@ -334,10 +343,7 @@ async def upload_custom_thumbnail(
 @app.get("/api/upload-progress/{upload_id}")
 async def get_upload_progress(upload_id: str, x_api_secret: Optional[str] = Header(None)):
     verify_secret(x_api_secret)
-    info = upload_progress_map.get(upload_id)
-    if not info:
-        return {"pct": 0, "current": 0, "total": 0, "status": "waiting"}
-    return info
+    return upload_progress_map.get(upload_id, {"pct": 0, "current": 0, "total": 0, "status": "waiting"})
 
 @app.post("/api/upload")
 async def upload_to_channel(
@@ -383,22 +389,13 @@ async def upload_to_channel(
         caption = f"{safe_name}\n{tags}".strip()
 
         msg = await tg_client.send_file(
-            CHANNEL_ID,
-            temp_path,
-            caption=caption,
-            supports_streaming=True,
-            thumb=thumb_path,
-            progress_callback=progress_cb,
+            CHANNEL_ID, temp_path, caption=caption, supports_streaming=True,
+            thumb=thumb_path, progress_callback=progress_cb,
             attributes=[DocumentAttributeFilename(safe_name)]
         )
 
         if thumb_path and os.path.exists(thumb_path):
-            await tg_client.send_file(
-                CHANNEL_ID,
-                thumb_path,
-                caption=f"#THUMB_FOR_{msg.id}",
-                force_document=False
-            )
+            await tg_client.send_file(CHANNEL_ID, thumb_path, caption=f"#THUMB_FOR_{msg.id}", force_document=False)
 
         upload_progress_map[uid] = {"pct": 100, "current": total_written, "total": total_written, "status": "done"}
         invalidate_cache()
@@ -416,7 +413,6 @@ async def upload_to_channel(
 async def delete_from_channel(msg_id: int, x_api_secret: Optional[str] = Header(None)):
     verify_secret(x_api_secret)
     to_delete = [msg_id]
-    # Auto-clean associated custom thumbnails (no orphan files)
     old_thumbs = channel_cache.get("custom_thumbs", {}).get(msg_id, [])
     if old_thumbs:
         to_delete.extend(old_thumbs)
@@ -424,19 +420,50 @@ async def delete_from_channel(msg_id: int, x_api_secret: Optional[str] = Header(
     invalidate_cache()
     return {"status": "deleted", "deleted_ids": to_delete}
 
+# ------------------ Named & Revocable Share Links API ------------------
 @app.get("/api/share/create")
 async def create_share_link(
     msg_id: int,
     minutes: int = Query(0),
+    label: str = Query("Unnamed"),
+    file_name: str = Query(""),
     request: Request = None,
     x_api_secret: Optional[str] = Header(None)
 ):
     verify_secret(x_api_secret)
+    lid = uuid.uuid4().hex[:10]
     exp = int(time.time()) + (minutes * 60) if minutes > 0 else 0
-    sig = sign_share(msg_id, exp)
+    sig = sign_share(lid, msg_id, exp)
     base = str(request.base_url).rstrip("/")
-    url = f"{base}/share/{msg_id}?exp={exp}&sig={sig}"
-    return {"url": url, "exp": exp}
+    url = f"{base}/share/{msg_id}?lid={lid}&exp={exp}&sig={sig}"
+
+    record = {
+        "lid": lid,
+        "label": label.strip() or "Unnamed",
+        "msg_id": msg_id,
+        "file_name": file_name,
+        "exp": exp,
+        "url": url,
+        "created_at": time.strftime("%Y-%m-%d %H:%M", time.gmtime())
+    }
+    msg = await tg_client.send_message(CHANNEL_ID, f"#SHARE_LINK_{lid}\n{json.dumps(record)}")
+    record["record_msg_id"] = msg.id
+    channel_cache["share_links"][lid] = record
+    return record
+
+@app.delete("/api/share/revoke/{lid}")
+async def revoke_share_link(lid: str, x_api_secret: Optional[str] = Header(None)):
+    verify_secret(x_api_secret)
+    await scan_channel(force=False)
+    rec = channel_cache["share_links"].get(lid)
+    if not rec:
+        await scan_channel(force=True)
+        rec = channel_cache["share_links"].get(lid)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Share link not found")
+    await tg_client.delete_messages(CHANNEL_ID, rec["record_msg_id"])
+    channel_cache["share_links"].pop(lid, None)
+    return {"status": "revoked", "lid": lid}
 
 async def _stream_msg(msg_id: int, request: Request, download: int):
     msg = await tg_client.get_messages(CHANNEL_ID, ids=msg_id)
@@ -500,12 +527,7 @@ async def _stream_msg(msg_id: int, request: Request, download: int):
     return StreamingResponse(stream_generator(), status_code=status_code, headers=headers, media_type=mime)
 
 @app.get("/api/stream/{msg_id}")
-async def stream_file(
-    msg_id: int,
-    request: Request,
-    download: int = Query(0),
-    secret: Optional[str] = Query(None)
-):
+async def stream_file(msg_id: int, request: Request, download: int = Query(0), secret: Optional[str] = Query(None)):
     verify_secret(secret)
     return await _stream_msg(msg_id, request, download)
 
@@ -513,20 +535,21 @@ async def stream_file(
 async def stream_shared_file(
     msg_id: int,
     request: Request,
+    lid: str = Query(...),
     exp: int = Query(...),
     sig: str = Query(...),
     download: int = Query(0)
 ):
-    if not verify_share(msg_id, exp, sig):
-        raise HTTPException(status_code=403, detail="Access Denied: Invalid or Expired Share Link")
+    if not await verify_share_async(lid, msg_id, exp, sig):
+        raise HTTPException(status_code=403, detail="Access Denied: Invalid, Revoked, or Expired Share Link")
     return await _stream_msg(msg_id, request, download)
 
 @app.get("/share/{msg_id}", response_class=HTMLResponse)
-async def shared_page(msg_id: int, exp: int = Query(...), sig: str = Query(...)):
-    if not verify_share(msg_id, exp, sig):
+async def shared_page(msg_id: int, lid: str = Query(...), exp: int = Query(...), sig: str = Query(...)):
+    if not await verify_share_async(lid, msg_id, exp, sig):
         return HTMLResponse("""<!DOCTYPE html><html><head><meta charset="UTF-8"><title>403 Forbidden</title>
         <style>body{background:#030712;color:#ff4d6d;font-family:monospace;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;text-align:center;}</style>
-        </head><body><div><h1>⛔ 403 // ACCESS DENIED</h1><p>This secure share link is invalid, tampered, or expired.</p></div></body></html>""", status_code=403)
+        </head><body><div><h1>⛔ 403 // ACCESS DENIED</h1><p>This secure share link is invalid, revoked, tampered, or expired.</p></div></body></html>""", status_code=403)
 
     msg = await tg_client.get_messages(CHANNEL_ID, ids=msg_id)
     if not msg or not msg.media:
@@ -537,8 +560,8 @@ async def shared_page(msg_id: int, exp: int = Query(...), sig: str = Query(...))
     mime = msg.file.mime_type or "application/octet-stream"
     mtype = detect_media_type(mime, ext)
     size_str = format_size(msg.file.size)
-    stream_url = f"/share/stream/{msg_id}?exp={exp}&sig={sig}&download=0"
-    dl_url = f"/share/stream/{msg_id}?exp={exp}&sig={sig}&download=1"
+    stream_url = f"/share/stream/{msg_id}?lid={lid}&exp={exp}&sig={sig}&download=0"
+    dl_url = f"/share/stream/{msg_id}?lid={lid}&exp={exp}&sig={sig}&download=1"
     exp_label = "NO EXPIRY" if exp == 0 else time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(exp))
 
     if mtype == "video":
@@ -621,37 +644,31 @@ HTML_UI = """<!DOCTYPE html>
   body.theme-stealth { --bg: #0a0a0a; --glass: rgba(20, 20, 20, 0.85); --cyan: #e5e7eb; --purple: #6b7280; --border: rgba(255, 255, 255, 0.16); }
   * { box-sizing: border-box; }
   body {
-    margin: 0;
-    background: var(--bg);
+    margin: 0; background: var(--bg);
     background-image:
       radial-gradient(circle at 15% 15%, rgba(0,240,255,0.07), transparent 40%),
       radial-gradient(circle at 85% 85%, rgba(139,92,246,0.09), transparent 40%),
       linear-gradient(rgba(0,240,255,0.03) 1px, transparent 1px),
       linear-gradient(90deg, rgba(0,240,255,0.03) 1px, transparent 1px);
     background-size: 100% 100%, 100% 100%, 38px 38px, 38px 38px;
-    color: var(--text);
-    font-family: 'Rajdhani', sans-serif;
-    min-height: 100vh;
-    padding: 18px;
+    color: var(--text); font-family: 'Rajdhani', sans-serif; min-height: 100vh; padding: 18px;
   }
   .container { max-width: 1240px; margin: 0 auto; }
   .topbar {
     display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
     background: var(--glass); backdrop-filter: blur(12px);
-    border: 1px solid var(--border); border-radius: 14px; padding: 14px 18px;
-    box-shadow: 0 0 22px rgba(0,240,255,0.08); margin-bottom: 18px;
+    border: 1px solid var(--border); border-radius: 14px; padding: 14px 18px; margin-bottom: 18px;
   }
-  .brand { font-family: 'Orbitron', sans-serif; font-size: 20px; letter-spacing: 2px; color: var(--cyan); text-shadow: 0 0 12px rgba(0,240,255,0.4); }
+  .brand { font-family: 'Orbitron', sans-serif; font-size: 20px; letter-spacing: 2px; color: var(--cyan); }
   .bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
   input, select, button, textarea {
     background: rgba(2, 6, 23, 0.8); border: 1px solid var(--border); color: var(--text);
     padding: 9px 12px; border-radius: 8px; font-family: 'Rajdhani', sans-serif; font-size: 15px; outline: none;
   }
-  input:focus, select:focus, textarea:focus { border-color: var(--cyan); box-shadow: 0 0 10px rgba(0,240,255,0.3); }
+  input:focus, select:focus, textarea:focus { border-color: var(--cyan); }
   button {
     background: linear-gradient(90deg, rgba(0,240,255,0.16), rgba(139,92,246,0.2));
-    border: 1px solid var(--cyan); color: var(--cyan); font-weight: 700; cursor: pointer;
-    letter-spacing: 0.5px; transition: 0.2s;
+    border: 1px solid var(--cyan); color: var(--cyan); font-weight: 700; cursor: pointer; transition: 0.2s;
   }
   button:hover { background: var(--cyan); color: #020617; }
   button:disabled { opacity: 0.4; cursor: not-allowed; }
@@ -688,7 +705,7 @@ HTML_UI = """<!DOCTYPE html>
   .drawer-backdrop { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.65); z-index: 900; }
   .drawer-backdrop.open { display: block; }
   .drawer {
-    position: fixed; top: 0; right: -430px; width: 100%; max-width: 410px; height: 100vh;
+    position: fixed; top: 0; right: -440px; width: 100%; max-width: 420px; height: 100vh;
     background: rgba(9, 14, 28, 0.96); backdrop-filter: blur(18px);
     border-left: 1px solid var(--cyan); z-index: 950; padding: 20px; overflow-y: auto; transition: right 0.28s ease;
   }
@@ -698,6 +715,7 @@ HTML_UI = """<!DOCTYPE html>
   .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .stat-box { background: #020617; border: 1px solid rgba(0,240,255,0.18); border-radius: 8px; padding: 10px; text-align: center; }
   .stat-val { font-family: 'Orbitron', sans-serif; font-size: 17px; color: var(--cyan); }
+  .link-item { background: #020617; border: 1px solid rgba(0,240,255,0.2); border-radius: 8px; padding: 10px; margin-bottom: 8px; }
 
   .p-wrap { margin-top: 10px; display: none; }
   .p-wrap.active { display: block; }
@@ -797,6 +815,11 @@ HTML_UI = """<!DOCTYPE html>
   </div>
 
   <div class="drawer-sec">
+    <h3>🔗 MANAGE SHARE LINKS</h3>
+    <div id="shareLinksList" class="muted">No active share links yet.</div>
+  </div>
+
+  <div class="drawer-sec">
     <h3>📝 QUICK NOTE CREATOR</h3>
     <textarea id="quickNoteText" rows="3" placeholder="Write a note or paste a link to save in Telegram..." style="width:100%; margin-bottom:8px;"></textarea>
     <button onclick="saveQuickNote()" style="width:100%;">💾 SAVE NOTE</button>
@@ -863,11 +886,13 @@ HTML_UI = """<!DOCTYPE html>
 <div id="shareModal" class="modal" onclick="if(event.target===this) closeShare()">
   <div class="modal-box modal-sm">
     <div class="modal-head">
-      <div class="modal-title">🔗 SECURE SHARE LINK</div>
+      <div class="modal-title">🔗 CREATE NAMED SHARE LINK</div>
       <button class="btn-sm" onclick="closeShare()">✖</button>
     </div>
     <div class="modal-body">
       <div id="shareFileName" style="font-weight:700; margin-bottom:10px; word-break:break-all;"></div>
+      <label class="muted">Recipient / Label Name (so you remember who got it):</label>
+      <input type="text" id="shareLabel" placeholder="e.g. Rahim Bhai, Client Demo" style="width:100%; margin:6px 0 10px;">
       <label class="muted">Link Time Limit:</label>
       <select id="shareExpiry" style="width:100%; margin:6px 0 10px;" onchange="toggleCustomMin()">
         <option value="0">No Limit (Forever)</option>
@@ -890,46 +915,35 @@ HTML_UI = """<!DOCTYPE html>
 
 <script>
 let allFiles = [];
+let allShareLinks = [];
 let currentXhr = null;
 let pollTimer = null;
 let uploadCancelled = false;
 let autoThumbBlob = null;
 let shareTargetId = null;
+let shareTargetName = '';
 let thumbTargetId = null;
 let editTargetId = null;
 
 const getSecret = () => document.getElementById('secret').value.trim();
 
-function setTheme(cls) {
-  document.body.className = cls;
-  localStorage.setItem('tg_cloud_theme', cls);
-}
-
-function togglePw() {
-  const el = document.getElementById('secret');
-  el.type = el.type === 'password' ? 'text' : 'password';
-}
-
+function setTheme(cls) { document.body.className = cls; localStorage.setItem('tg_cloud_theme', cls); }
+function togglePw() { const el = document.getElementById('secret'); el.type = el.type === 'password' ? 'text' : 'password'; }
 function toggleDrawer(open) {
   document.getElementById('drawer').classList.toggle('open', open);
   document.getElementById('drawerBackdrop').classList.toggle('open', open);
 }
-
 function onRememberChange() {
-  if (!document.getElementById('rememberPw').checked) {
-    localStorage.removeItem('tg_cloud_secret');
-  } else {
-    const s = getSecret();
-    if (s) localStorage.setItem('tg_cloud_secret', s);
-  }
+  if (!document.getElementById('rememberPw').checked) localStorage.removeItem('tg_cloud_secret');
+  else if (getSecret()) localStorage.setItem('tg_cloud_secret', getSecret());
 }
-
 function lockCloud() {
   localStorage.removeItem('tg_cloud_secret');
   document.getElementById('rememberPw').checked = false;
   document.getElementById('secret').value = '';
-  allFiles = [];
+  allFiles = []; allShareLinks = [];
   document.getElementById('grid').innerHTML = '';
+  renderShareLinks();
   document.getElementById('status').innerText = '🔒 Locked';
   toggleDrawer(false);
 }
@@ -941,14 +955,41 @@ function formatBytes(b) {
   return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
 }
 
+function renderShareLinks() {
+  const box = document.getElementById('shareLinksList');
+  if (!allShareLinks.length) {
+    box.innerHTML = '<div class="muted">No active share links yet.</div>';
+    return;
+  }
+  box.innerHTML = allShareLinks.map(l => {
+    const expTxt = l.exp === 0 ? 'Forever' : new Date(l.exp * 1000).toLocaleString();
+    const expired = l.exp !== 0 && Date.now() > l.exp * 1000;
+    return `<div class="link-item">
+      <div style="font-weight:700; color:var(--cyan);">${l.label} ${expired ? '<span style="color:var(--danger);font-size:11px;">(EXPIRED)</span>' : ''}</div>
+      <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">📄 ${l.file_name || ('File #' + l.msg_id)}</div>
+      <div class="muted" style="margin-bottom:6px;">⏳ ${expTxt}</div>
+      <div class="bar" style="gap:6px;">
+        <button class="btn-sm" onclick="navigator.clipboard.writeText('${l.url}'); alert('✅ Copied!')">📋 Copy</button>
+        <button class="btn-sm btn-danger" onclick="revokeLink('${l.lid}')">🗑 Revoke</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function revokeLink(lid) {
+  if (!confirm('Revoke & delete this share link? The recipient will immediately lose access.')) return;
+  const res = await fetch(`/api/share/revoke/${lid}`, { method: 'DELETE', headers: { 'X-API-Secret': getSecret() } });
+  if (res.ok) {
+    allShareLinks = allShareLinks.filter(x => x.lid !== lid);
+    renderShareLinks();
+  }
+}
+
 function onFilesSelected() {
   const files = Array.from(document.getElementById('fileInput').files);
   autoThumbBlob = null;
   document.getElementById('autoThumbPreview').innerHTML = '';
-  if (!files.length) {
-    document.getElementById('selectedSize').innerText = '';
-    return;
-  }
+  if (!files.length) { document.getElementById('selectedSize').innerText = ''; return; }
   const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
   document.getElementById('selectedSize').innerText = `📦 ${files.length} file(s) • TOTAL: ${formatBytes(totalBytes)}`;
   document.getElementById('renameInput').value = files.length === 1 ? files[0].name : '';
@@ -970,9 +1011,7 @@ function onFilesSelected() {
       canvas.getContext('2d').drawImage(vid, 0, 0, canvas.width, canvas.height);
       canvas.toBlob((blob) => {
         autoThumbBlob = blob;
-        if (blob) {
-          document.getElementById('autoThumbPreview').innerHTML = `<img src="${URL.createObjectURL(blob)}" style="width:100%;max-height:100px;object-fit:cover;border-radius:8px;border:1px solid var(--border);">`;
-        }
+        if (blob) document.getElementById('autoThumbPreview').innerHTML = `<img src="${URL.createObjectURL(blob)}" style="width:100%;max-height:100px;object-fit:cover;border-radius:8px;border:1px solid var(--border);">`;
         URL.revokeObjectURL(objUrl);
       }, 'image/jpeg', 0.85);
     };
@@ -998,11 +1037,11 @@ async function loadFiles(force = false) {
 
   const res = await fetch(`/api/files?media_type=${t}&category=${c}&force=${force ? 1 : 0}`, { headers: { 'X-API-Secret': s } });
   if (!res.ok) { document.getElementById('status').innerText = '❌ Invalid API_SECRET or Error'; return; }
-  if (document.getElementById('rememberPw').checked) {
-    localStorage.setItem('tg_cloud_secret', s);
-  }
+  if (document.getElementById('rememberPw').checked) localStorage.setItem('tg_cloud_secret', s);
   const data = await res.json();
   allFiles = data.files || [];
+  allShareLinks = data.share_links || [];
+  renderShareLinks();
 
   const catSel = document.getElementById('catFilter');
   const currentCat = catSel.value;
@@ -1026,10 +1065,7 @@ function renderGrid() {
   const q = document.getElementById('searchBox').value.trim().toLowerCase();
   const sort = document.getElementById('sortBy').value;
 
-  let list = allFiles.filter(f =>
-    f.name.toLowerCase().includes(q) || (f.caption || '').toLowerCase().includes(q)
-  );
-
+  let list = allFiles.filter(f => f.name.toLowerCase().includes(q) || (f.caption || '').toLowerCase().includes(q));
   if (sort === 'oldest') list.sort((a,b) => a.msg_id - b.msg_id);
   else if (sort === 'size_desc') list.sort((a,b) => b.size_bytes - a.size_bytes);
   else if (sort === 'size_asc') list.sort((a,b) => a.size_bytes - b.size_bytes);
@@ -1045,9 +1081,7 @@ function renderGrid() {
     const viewAction = canView ? `onclick="openViewer(${f.msg_id}, '${safeName}', '${f.media_type}')"` : '';
     const thumbHtml = isNote
       ? `<div style="font-size:13px;padding:12px;color:#cbd5e1;overflow:hidden;text-align:left;width:100%;height:100%;white-space:pre-wrap;">${(f.caption || '').replace(/</g,'&lt;')}</div>`
-      : (f.has_thumb
-          ? `<img src="/api/thumb/${thumbId}?secret=${encodeURIComponent(s)}" loading="lazy" onerror="this.style.display='none'; this.parentElement.innerHTML='${ico}';">`
-          : ico);
+      : (f.has_thumb ? `<img src="/api/thumb/${thumbId}?secret=${encodeURIComponent(s)}" loading="lazy" onerror="this.style.display='none'; this.parentElement.innerHTML='${ico}';">` : ico);
     const badges = f.categories.length ? f.categories.map(x => `<span class="badge">#${x}</span>`).join('') : '<span class="badge">Uncategorized</span>';
     const viewLabel = (f.media_type==='video'||f.media_type==='audio') ? '▶' : ((f.media_type==='text'||isNote) ? '📖' : '👁');
 
@@ -1072,15 +1106,10 @@ async function saveQuickNote() {
   const txt = document.getElementById('quickNoteText').value.trim();
   if (!txt) return alert('Write something first');
   const res = await fetch('/api/note', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-Secret': getSecret() },
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-API-Secret': getSecret() },
     body: JSON.stringify({ text: txt })
   });
-  if (res.ok) {
-    document.getElementById('quickNoteText').value = '';
-    alert('✅ Note saved to Telegram!');
-    loadFiles(true);
-  }
+  if (res.ok) { document.getElementById('quickNoteText').value = ''; alert('✅ Note saved to Telegram!'); loadFiles(true); }
 }
 
 function openEdit(msgId) {
@@ -1091,11 +1120,9 @@ function openEdit(msgId) {
 }
 function closeEdit() { document.getElementById('editModal').classList.remove('open'); }
 async function saveEditCaption() {
-  const cap = document.getElementById('editCaptionText').value;
   const res = await fetch(`/api/files/${editTargetId}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', 'X-API-Secret': getSecret() },
-    body: JSON.stringify({ caption: cap })
+    method: 'PATCH', headers: { 'Content-Type': 'application/json', 'X-API-Secret': getSecret() },
+    body: JSON.stringify({ caption: document.getElementById('editCaptionText').value })
   });
   if (res.ok) { closeEdit(); loadFiles(true); }
 }
@@ -1108,10 +1135,8 @@ async function openViewer(id, name, type) {
   if (type === 'note') {
     document.getElementById('viewerDl').style.display = 'none';
     const item = allFiles.find(x => x.msg_id === id);
-    const pre = document.createElement('pre');
-    pre.textContent = item ? item.caption : '';
-    body.innerHTML = ''; body.appendChild(pre);
-    return;
+    const pre = document.createElement('pre'); pre.textContent = item ? item.caption : '';
+    body.innerHTML = ''; body.appendChild(pre); return;
   }
   document.getElementById('viewerDl').style.display = 'inline-block';
   const url = `/api/stream/${id}?download=0&secret=${encodeURIComponent(s)}`;
@@ -1122,21 +1147,13 @@ async function openViewer(id, name, type) {
   else if (type === 'pdf') body.innerHTML = `<iframe src="${url}"></iframe>`;
   else if (type === 'text') {
     body.innerHTML = `<div class="muted">⏳ Loading...</div>`;
-    const pre = document.createElement('pre');
-    pre.textContent = await (await fetch(url)).text();
+    const pre = document.createElement('pre'); pre.textContent = await (await fetch(url)).text();
     body.innerHTML = ''; body.appendChild(pre);
   }
 }
-function closeViewer() {
-  document.getElementById('viewerModal').classList.remove('open');
-  document.getElementById('viewerBody').innerHTML = '';
-}
+function closeViewer() { document.getElementById('viewerModal').classList.remove('open'); document.getElementById('viewerBody').innerHTML = ''; }
 
-function triggerChangeThumb(msgId) {
-  thumbTargetId = msgId;
-  document.getElementById('changeThumbInput').value = '';
-  document.getElementById('changeThumbInput').click();
-}
+function triggerChangeThumb(msgId) { thumbTargetId = msgId; document.getElementById('changeThumbInput').value = ''; document.getElementById('changeThumbInput').click(); }
 async function submitChangedThumb() {
   const f = document.getElementById('changeThumbInput').files[0];
   if (!f || !thumbTargetId) return;
@@ -1148,21 +1165,25 @@ async function submitChangedThumb() {
 }
 
 function openShare(id, name) {
-  shareTargetId = id;
+  shareTargetId = id; shareTargetName = name;
   document.getElementById('shareFileName').innerText = name;
+  document.getElementById('shareLabel').value = '';
   document.getElementById('shareResultWrap').style.display = 'none';
   document.getElementById('shareModal').classList.add('open');
 }
 function closeShare() { document.getElementById('shareModal').classList.remove('open'); }
-function toggleCustomMin() {
-  document.getElementById('shareCustomMin').style.display = document.getElementById('shareExpiry').value === 'custom' ? 'block' : 'none';
-}
+function toggleCustomMin() { document.getElementById('shareCustomMin').style.display = document.getElementById('shareExpiry').value === 'custom' ? 'block' : 'none'; }
 async function generateShareLink() {
   const sel = document.getElementById('shareExpiry').value;
   const minutes = sel === 'custom' ? (parseInt(document.getElementById('shareCustomMin').value) || 0) : parseInt(sel);
-  const res = await fetch(`/api/share/create?msg_id=${shareTargetId}&minutes=${minutes}`, { headers: { 'X-API-Secret': getSecret() } });
+  const label = encodeURIComponent(document.getElementById('shareLabel').value.trim() || 'Unnamed');
+  const fname = encodeURIComponent(shareTargetName);
+  const res = await fetch(`/api/share/create?msg_id=${shareTargetId}&minutes=${minutes}&label=${label}&file_name=${fname}`, { headers: { 'X-API-Secret': getSecret() } });
   if (!res.ok) return alert('Failed');
-  document.getElementById('shareResultUrl').value = (await res.json()).url;
+  const rec = await res.json();
+  allShareLinks.unshift(rec);
+  renderShareLinks();
+  document.getElementById('shareResultUrl').value = rec.url;
   document.getElementById('shareResultWrap').style.display = 'block';
 }
 function copyShareUrl() {
@@ -1173,12 +1194,9 @@ function copyShareUrl() {
 
 function setBars(p1, p2) {
   const overall = Math.round((p1 * 0.5) + (p2 * 0.5));
-  document.getElementById('p1Fill').style.width = p1 + '%';
-  document.getElementById('p1Txt').innerText = p1 + '%';
-  document.getElementById('p2Fill').style.width = p2 + '%';
-  document.getElementById('p2Txt').innerText = p2 + '%';
-  document.getElementById('p3Fill').style.width = overall + '%';
-  document.getElementById('p3Txt').innerText = overall + '%';
+  document.getElementById('p1Fill').style.width = p1 + '%'; document.getElementById('p1Txt').innerText = p1 + '%';
+  document.getElementById('p2Fill').style.width = p2 + '%'; document.getElementById('p2Txt').innerText = p2 + '%';
+  document.getElementById('p3Fill').style.width = overall + '%'; document.getElementById('p3Txt').innerText = overall + '%';
 }
 
 function uploadSinglePromise(file, idx, totalFiles, customThumb) {
@@ -1221,12 +1239,8 @@ function uploadSinglePromise(file, idx, totalFiles, customThumb) {
 
     currentXhr.onload = () => {
       if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-      if (currentXhr.status >= 200 && currentXhr.status < 300) {
-        setBars(100, 100);
-        resolve();
-      } else {
-        reject(new Error('HTTP ' + currentXhr.status));
-      }
+      if (currentXhr.status >= 200 && currentXhr.status < 300) { setBars(100, 100); resolve(); }
+      else reject(new Error('HTTP ' + currentXhr.status));
     };
     currentXhr.onerror = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } reject(new Error('Network error')); };
     currentXhr.onabort = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } reject(new Error('Cancelled')); };
@@ -1248,31 +1262,19 @@ async function startMultiUpload() {
   let doneCount = 0;
   for (let i = 0; i < files.length; i++) {
     if (uploadCancelled) break;
-    try {
-      await uploadSinglePromise(files[i], i, files.length, customThumb);
-      doneCount++;
-    } catch (err) {
-      if (uploadCancelled || err.message === 'Cancelled') {
-        document.getElementById('uploadMsg').innerText = '⚠ Upload Cancelled';
-        break;
-      }
+    try { await uploadSinglePromise(files[i], i, files.length, customThumb); doneCount++; }
+    catch (err) {
+      if (uploadCancelled || err.message === 'Cancelled') { document.getElementById('uploadMsg').innerText = '⚠ Upload Cancelled'; break; }
       document.getElementById('uploadMsg').innerText = `❌ Failed on ${files[i].name}: ${err.message}`;
     }
   }
-
   document.getElementById('uploadBtn').disabled = false;
   document.getElementById('cancelBtn').style.display = 'none';
   currentXhr = null;
-  if (!uploadCancelled) {
-    document.getElementById('uploadMsg').innerText = `✅ Uploaded ${doneCount}/${files.length} file(s)!`;
-    loadFiles(true);
-  }
+  if (!uploadCancelled) { document.getElementById('uploadMsg').innerText = `✅ Uploaded ${doneCount}/${files.length} file(s)!`; loadFiles(true); }
 }
 
-function cancelUpload() {
-  uploadCancelled = true;
-  if (currentXhr) currentXhr.abort();
-}
+function cancelUpload() { uploadCancelled = true; if (currentXhr) currentXhr.abort(); }
 
 async function delFile(id) {
   if (!confirm('Delete this item (and its thumbnail) permanently from Telegram?')) return;
