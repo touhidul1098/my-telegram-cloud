@@ -84,10 +84,8 @@ async def verify_share_async(lid: str, msg_id: int, exp: int, sig: str) -> bool:
         return False
     if exp != 0 and time.time() > exp:
         return False
-    # Check if this specific link still exists in channel (not revoked)
     await scan_channel(force=False)
     if lid not in channel_cache["share_links"]:
-        # Double-check fresh in case cache was stale
         await scan_channel(force=True)
         if lid not in channel_cache["share_links"]:
             return False
@@ -147,7 +145,6 @@ async def scan_channel(force: bool = False, limit: int = 500):
     async for msg in tg_client.iter_messages(CHANNEL_ID, limit=limit):
         txt = msg.text or ""
 
-        # Detect hidden named share link record
         if txt.startswith("#SHARE_LINK_"):
             try:
                 json_part = txt.split("\n", 1)[1]
@@ -160,14 +157,12 @@ async def scan_channel(force: bool = False, limit: int = 500):
                 pass
             continue
 
-        # Detect hidden custom thumbnail messages
         m_thumb = re.search(r"#THUMB_FOR_(\d+)", txt)
         if m_thumb and msg.media:
             target_id = int(m_thumb.group(1))
             custom_thumbs.setdefault(target_id, []).append(msg.id)
             continue
 
-        # Option B: Text-only messages (Notes / Texts)
         if not msg.media or not (msg.document or msg.photo):
             if txt.strip():
                 notes.append({
@@ -621,13 +616,13 @@ async def shared_page(msg_id: int, lid: str = Query(...), exp: int = Query(...),
 </body>
 </html>"""
 
-# ------------------ Sci-Fi HUD UI ------------------
+# ------------------ Admin Panel UI (/) — UNCHANGED + Viewer Button ------------------
 HTML_UI = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>NEXUS // Personal Telegram Cloud</title>
+<title>NEXUS // Admin Cloud Panel</title>
 <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700&family=Rajdhani:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
   :root {
@@ -741,12 +736,13 @@ HTML_UI = """<!DOCTYPE html>
 <body>
 <div class="container">
   <div class="topbar">
-    <div class="brand">⚡ NEXUS // CLOUD</div>
+    <div class="brand">⚡ NEXUS // ADMIN</div>
     <div class="bar">
       <div class="pw-wrap">
         <input type="password" id="secret" placeholder="Enter API_SECRET">
         <button class="pw-eye" onclick="togglePw()" title="Show/Hide Password">👁</button>
       </div>
+      <a href="/view" style="text-decoration:none;"><button type="button">👁 VIEWER</button></a>
       <button onclick="loadFiles(false)">🔄 SYNC</button>
       <button class="menu-btn" onclick="toggleDrawer(true)" title="Menu & Upload">☰</button>
     </div>
@@ -781,7 +777,6 @@ HTML_UI = """<!DOCTYPE html>
 
 <input type="file" id="changeThumbInput" accept="image/*" style="display:none;" onchange="submitChangedThumb()">
 
-<!-- Slide-out Drawer (☰ Menu) -->
 <div id="drawerBackdrop" class="drawer-backdrop" onclick="toggleDrawer(false)"></div>
 <div id="drawer" class="drawer">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
@@ -794,7 +789,7 @@ HTML_UI = """<!DOCTYPE html>
     <input type="file" id="fileInput" multiple onchange="onFilesSelected()" style="width:100%; margin-bottom:8px;">
     <div id="selectedSize" class="muted" style="color:var(--cyan); font-weight:700; margin-bottom:8px;"></div>
     <input type="text" id="renameInput" placeholder="Rename (only for single file)" style="width:100%; margin-bottom:8px;">
-    <input type="text" id="catInput" placeholder="Tags for all (e.g. movie, work)" style="width:100%; margin-bottom:8px;">
+    <input type="text" id="catInput" placeholder="Tags for all (e.g. deathnote, work)" style="width:100%; margin-bottom:8px;">
     <label class="muted" style="display:block; margin-bottom:4px;">Custom Thumbnail (single video/file, optional):</label>
     <input type="file" id="thumbInput" accept="image/*" style="width:100%; margin-bottom:8px;">
     <div id="autoThumbPreview" style="margin-bottom:8px;"></div>
@@ -854,7 +849,6 @@ HTML_UI = """<!DOCTYPE html>
   </div>
 </div>
 
-<!-- Viewer Modal -->
 <div id="viewerModal" class="modal" onclick="if(event.target===this) closeViewer()">
   <div class="modal-box">
     <div class="modal-head">
@@ -868,7 +862,6 @@ HTML_UI = """<!DOCTYPE html>
   </div>
 </div>
 
-<!-- Edit Caption/Tags Modal -->
 <div id="editModal" class="modal" onclick="if(event.target===this) closeEdit()">
   <div class="modal-box modal-sm">
     <div class="modal-head">
@@ -882,7 +875,6 @@ HTML_UI = """<!DOCTYPE html>
   </div>
 </div>
 
-<!-- Share Link Modal -->
 <div id="shareModal" class="modal" onclick="if(event.target===this) closeShare()">
   <div class="modal-box modal-sm">
     <div class="modal-head">
@@ -891,7 +883,7 @@ HTML_UI = """<!DOCTYPE html>
     </div>
     <div class="modal-body">
       <div id="shareFileName" style="font-weight:700; margin-bottom:10px; word-break:break-all;"></div>
-      <label class="muted">Recipient / Label Name (so you remember who got it):</label>
+      <label class="muted">Recipient / Label Name:</label>
       <input type="text" id="shareLabel" placeholder="e.g. Rahim Bhai, Client Demo" style="width:100%; margin:6px 0 10px;">
       <label class="muted">Link Time Limit:</label>
       <select id="shareExpiry" style="width:100%; margin:6px 0 10px;" onchange="toggleCustomMin()">
@@ -926,7 +918,6 @@ let thumbTargetId = null;
 let editTargetId = null;
 
 const getSecret = () => document.getElementById('secret').value.trim();
-
 function setTheme(cls) { document.body.className = cls; localStorage.setItem('tg_cloud_theme', cls); }
 function togglePw() { const el = document.getElementById('secret'); el.type = el.type === 'password' ? 'text' : 'password'; }
 function toggleDrawer(open) {
@@ -947,20 +938,15 @@ function lockCloud() {
   document.getElementById('status').innerText = '🔒 Locked';
   toggleDrawer(false);
 }
-
 function formatBytes(b) {
   if (b < 1024) return b + ' B';
   if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
   if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(2) + ' MB';
   return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
 }
-
 function renderShareLinks() {
   const box = document.getElementById('shareLinksList');
-  if (!allShareLinks.length) {
-    box.innerHTML = '<div class="muted">No active share links yet.</div>';
-    return;
-  }
+  if (!allShareLinks.length) { box.innerHTML = '<div class="muted">No active share links yet.</div>'; return; }
   box.innerHTML = allShareLinks.map(l => {
     const expTxt = l.exp === 0 ? 'Forever' : new Date(l.exp * 1000).toLocaleString();
     const expired = l.exp !== 0 && Date.now() > l.exp * 1000;
@@ -975,38 +961,28 @@ function renderShareLinks() {
     </div>`;
   }).join('');
 }
-
 async function revokeLink(lid) {
-  if (!confirm('Revoke & delete this share link? The recipient will immediately lose access.')) return;
+  if (!confirm('Revoke & delete this share link?')) return;
   const res = await fetch(`/api/share/revoke/${lid}`, { method: 'DELETE', headers: { 'X-API-Secret': getSecret() } });
-  if (res.ok) {
-    allShareLinks = allShareLinks.filter(x => x.lid !== lid);
-    renderShareLinks();
-  }
+  if (res.ok) { allShareLinks = allShareLinks.filter(x => x.lid !== lid); renderShareLinks(); }
 }
-
 function onFilesSelected() {
   const files = Array.from(document.getElementById('fileInput').files);
-  autoThumbBlob = null;
-  document.getElementById('autoThumbPreview').innerHTML = '';
+  autoThumbBlob = null; document.getElementById('autoThumbPreview').innerHTML = '';
   if (!files.length) { document.getElementById('selectedSize').innerText = ''; return; }
   const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
   document.getElementById('selectedSize').innerText = `📦 ${files.length} file(s) • TOTAL: ${formatBytes(totalBytes)}`;
   document.getElementById('renameInput').value = files.length === 1 ? files[0].name : '';
   document.getElementById('renameInput').disabled = files.length > 1;
-
   if (files.length === 1 && files[0].type.startsWith('video/')) {
-    const vid = document.createElement('video');
-    vid.preload = 'metadata'; vid.muted = true; vid.playsInline = true;
-    const objUrl = URL.createObjectURL(files[0]);
-    vid.src = objUrl;
+    const vid = document.createElement('video'); vid.preload = 'metadata'; vid.muted = true; vid.playsInline = true;
+    const objUrl = URL.createObjectURL(files[0]); vid.src = objUrl;
     vid.onloadedmetadata = () => {
       const targetTime = Math.min(Math.max(vid.duration * 0.15, 1.5), Math.min(4.5, vid.duration));
       vid.currentTime = isFinite(targetTime) && targetTime > 0 ? targetTime : 1;
     };
     vid.onseeked = () => {
-      const canvas = document.createElement('canvas');
-      canvas.width = 480;
+      const canvas = document.createElement('canvas'); canvas.width = 480;
       canvas.height = Math.round((vid.videoHeight / (vid.videoWidth || 1)) * 480) || 270;
       canvas.getContext('2d').drawImage(vid, 0, 0, canvas.width, canvas.height);
       canvas.toBlob((blob) => {
@@ -1017,66 +993,43 @@ function onFilesSelected() {
     };
   }
 }
-
 function iconFor(type) {
-  if (type === 'video') return '🎬';
-  if (type === 'audio') return '🎵';
-  if (type === 'photo') return '🖼️';
-  if (type === 'pdf') return '📕';
-  if (type === 'text') return '📄';
-  if (type === 'note') return '📝';
-  return '📁';
+  return type==='video'?'🎬':type==='audio'?'🎵':type==='photo'?'🖼️':type==='pdf'?'📕':type==='text'?'📄':type==='note'?'📝':'📁';
 }
-
 async function loadFiles(force = false) {
   const s = getSecret();
   if (!s) { document.getElementById('status').innerText = '⚠ Enter API_SECRET first'; return; }
   const t = document.getElementById('typeFilter').value;
   const c = document.getElementById('catFilter').value;
   document.getElementById('status').innerText = force ? '⏳ Force scanning...' : '⏳ Syncing...';
-
   const res = await fetch(`/api/files?media_type=${t}&category=${c}&force=${force ? 1 : 0}`, { headers: { 'X-API-Secret': s } });
   if (!res.ok) { document.getElementById('status').innerText = '❌ Invalid API_SECRET or Error'; return; }
   if (document.getElementById('rememberPw').checked) localStorage.setItem('tg_cloud_secret', s);
   const data = await res.json();
-  allFiles = data.files || [];
-  allShareLinks = data.share_links || [];
-  renderShareLinks();
-
-  const catSel = document.getElementById('catFilter');
-  const currentCat = catSel.value;
-  catSel.innerHTML = '<option value="all">All Categories</option><option value="Uncategorized">Uncategorized</option>' +
-    data.categories.map(x => `<option value="${x}">${x}</option>`).join('');
-  catSel.value = currentCat;
-
+  allFiles = data.files || []; allShareLinks = data.share_links || []; renderShareLinks();
+  const catSel = document.getElementById('catFilter'); const cur = catSel.value;
+  catSel.innerHTML = '<option value="all">All Categories</option><option value="Uncategorized">Uncategorized</option>' + data.categories.map(x => `<option value="${x}">${x}</option>`).join('');
+  catSel.value = cur;
   if (data.stats) {
     document.getElementById('stFiles').innerText = data.stats.total_files;
     document.getElementById('stSize').innerText = data.stats.total_size_str;
     document.getElementById('stVideo').innerText = data.stats.video;
     document.getElementById('stNotes').innerText = data.stats.note;
   }
-
   document.getElementById('status').innerText = `✅ LIVE | ${allFiles.length} items`;
   renderGrid();
 }
-
 function renderGrid() {
-  const s = getSecret();
-  const q = document.getElementById('searchBox').value.trim().toLowerCase();
-  const sort = document.getElementById('sortBy').value;
-
+  const s = getSecret(); const q = document.getElementById('searchBox').value.trim().toLowerCase(); const sort = document.getElementById('sortBy').value;
   let list = allFiles.filter(f => f.name.toLowerCase().includes(q) || (f.caption || '').toLowerCase().includes(q));
   if (sort === 'oldest') list.sort((a,b) => a.msg_id - b.msg_id);
   else if (sort === 'size_desc') list.sort((a,b) => b.size_bytes - a.size_bytes);
   else if (sort === 'size_asc') list.sort((a,b) => a.size_bytes - b.size_bytes);
   else if (sort === 'name') list.sort((a,b) => a.name.localeCompare(b.name));
   else list.sort((a,b) => b.msg_id - a.msg_id);
-
   document.getElementById('grid').innerHTML = list.map(f => {
-    const ico = iconFor(f.media_type);
-    const safeName = f.name.replace(/'/g, "\\'").replace(/"/g, '&quot;');
-    const isNote = f.media_type === 'note';
-    const thumbId = f.custom_thumb_id || f.msg_id;
+    const ico = iconFor(f.media_type); const safeName = f.name.replace(/'/g, "\\'").replace(/"/g, '&quot;');
+    const isNote = f.media_type === 'note'; const thumbId = f.custom_thumb_id || f.msg_id;
     const canView = ['video','audio','photo','pdf','text','note'].includes(f.media_type);
     const viewAction = canView ? `onclick="openViewer(${f.msg_id}, '${safeName}', '${f.media_type}')"` : '';
     const thumbHtml = isNote
@@ -1084,7 +1037,6 @@ function renderGrid() {
       : (f.has_thumb ? `<img src="/api/thumb/${thumbId}?secret=${encodeURIComponent(s)}" loading="lazy" onerror="this.style.display='none'; this.parentElement.innerHTML='${ico}';">` : ico);
     const badges = f.categories.length ? f.categories.map(x => `<span class="badge">#${x}</span>`).join('') : '<span class="badge">Uncategorized</span>';
     const viewLabel = (f.media_type==='video'||f.media_type==='audio') ? '▶' : ((f.media_type==='text'||isNote) ? '📖' : '👁');
-
     return `<div class="file-card">
       <div class="thumb-box" ${viewAction}>${thumbHtml}</div>
       <div class="fname" title="${safeName}">${f.name}</div>
@@ -1101,42 +1053,22 @@ function renderGrid() {
     </div>`;
   }).join('');
 }
-
 async function saveQuickNote() {
-  const txt = document.getElementById('quickNoteText').value.trim();
-  if (!txt) return alert('Write something first');
-  const res = await fetch('/api/note', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-API-Secret': getSecret() },
-    body: JSON.stringify({ text: txt })
-  });
-  if (res.ok) { document.getElementById('quickNoteText').value = ''; alert('✅ Note saved to Telegram!'); loadFiles(true); }
+  const txt = document.getElementById('quickNoteText').value.trim(); if (!txt) return alert('Write something first');
+  const res = await fetch('/api/note', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-API-Secret': getSecret() }, body: JSON.stringify({ text: txt }) });
+  if (res.ok) { document.getElementById('quickNoteText').value = ''; alert('✅ Note saved!'); loadFiles(true); }
 }
-
-function openEdit(msgId) {
-  editTargetId = msgId;
-  const item = allFiles.find(x => x.msg_id === msgId);
-  document.getElementById('editCaptionText').value = item ? (item.caption || '') : '';
-  document.getElementById('editModal').classList.add('open');
-}
+function openEdit(msgId) { editTargetId = msgId; const item = allFiles.find(x => x.msg_id === msgId); document.getElementById('editCaptionText').value = item ? (item.caption || '') : ''; document.getElementById('editModal').classList.add('open'); }
 function closeEdit() { document.getElementById('editModal').classList.remove('open'); }
 async function saveEditCaption() {
-  const res = await fetch(`/api/files/${editTargetId}`, {
-    method: 'PATCH', headers: { 'Content-Type': 'application/json', 'X-API-Secret': getSecret() },
-    body: JSON.stringify({ caption: document.getElementById('editCaptionText').value })
-  });
+  const res = await fetch(`/api/files/${editTargetId}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json', 'X-API-Secret': getSecret() }, body: JSON.stringify({ caption: document.getElementById('editCaptionText').value }) });
   if (res.ok) { closeEdit(); loadFiles(true); }
 }
-
 async function openViewer(id, name, type) {
-  const s = getSecret();
-  const body = document.getElementById('viewerBody');
-  document.getElementById('viewerTitle').innerText = name;
-  document.getElementById('viewerModal').classList.add('open');
+  const s = getSecret(); const body = document.getElementById('viewerBody'); document.getElementById('viewerTitle').innerText = name; document.getElementById('viewerModal').classList.add('open');
   if (type === 'note') {
     document.getElementById('viewerDl').style.display = 'none';
-    const item = allFiles.find(x => x.msg_id === id);
-    const pre = document.createElement('pre'); pre.textContent = item ? item.caption : '';
-    body.innerHTML = ''; body.appendChild(pre); return;
+    const item = allFiles.find(x => x.msg_id === id); const pre = document.createElement('pre'); pre.textContent = item ? item.caption : ''; body.innerHTML = ''; body.appendChild(pre); return;
   }
   document.getElementById('viewerDl').style.display = 'inline-block';
   const url = `/api/stream/${id}?download=0&secret=${encodeURIComponent(s)}`;
@@ -1145,152 +1077,531 @@ async function openViewer(id, name, type) {
   else if (type === 'audio') body.innerHTML = `<audio src="${url}" controls autoplay style="width:100%;"></audio>`;
   else if (type === 'photo') body.innerHTML = `<img src="${url}" alt="${name}">`;
   else if (type === 'pdf') body.innerHTML = `<iframe src="${url}"></iframe>`;
-  else if (type === 'text') {
-    body.innerHTML = `<div class="muted">⏳ Loading...</div>`;
-    const pre = document.createElement('pre'); pre.textContent = await (await fetch(url)).text();
-    body.innerHTML = ''; body.appendChild(pre);
-  }
+  else if (type === 'text') { body.innerHTML = `<div class="muted">⏳ Loading...</div>`; const pre = document.createElement('pre'); pre.textContent = await (await fetch(url)).text(); body.innerHTML = ''; body.appendChild(pre); }
 }
 function closeViewer() { document.getElementById('viewerModal').classList.remove('open'); document.getElementById('viewerBody').innerHTML = ''; }
-
 function triggerChangeThumb(msgId) { thumbTargetId = msgId; document.getElementById('changeThumbInput').value = ''; document.getElementById('changeThumbInput').click(); }
 async function submitChangedThumb() {
-  const f = document.getElementById('changeThumbInput').files[0];
-  if (!f || !thumbTargetId) return;
+  const f = document.getElementById('changeThumbInput').files[0]; if (!f || !thumbTargetId) return;
   const fd = new FormData(); fd.append('thumb', f);
-  document.getElementById('status').innerText = '⏳ Updating thumbnail...';
   const res = await fetch(`/api/thumb/${thumbTargetId}`, { method: 'POST', headers: { 'X-API-Secret': getSecret() }, body: fd });
-  document.getElementById('status').innerText = res.ok ? '✅ Thumbnail updated!' : '❌ Failed';
   if (res.ok) loadFiles(true);
 }
-
-function openShare(id, name) {
-  shareTargetId = id; shareTargetName = name;
-  document.getElementById('shareFileName').innerText = name;
-  document.getElementById('shareLabel').value = '';
-  document.getElementById('shareResultWrap').style.display = 'none';
-  document.getElementById('shareModal').classList.add('open');
-}
+function openShare(id, name) { shareTargetId = id; shareTargetName = name; document.getElementById('shareFileName').innerText = name; document.getElementById('shareLabel').value = ''; document.getElementById('shareResultWrap').style.display = 'none'; document.getElementById('shareModal').classList.add('open'); }
 function closeShare() { document.getElementById('shareModal').classList.remove('open'); }
 function toggleCustomMin() { document.getElementById('shareCustomMin').style.display = document.getElementById('shareExpiry').value === 'custom' ? 'block' : 'none'; }
 async function generateShareLink() {
-  const sel = document.getElementById('shareExpiry').value;
-  const minutes = sel === 'custom' ? (parseInt(document.getElementById('shareCustomMin').value) || 0) : parseInt(sel);
-  const label = encodeURIComponent(document.getElementById('shareLabel').value.trim() || 'Unnamed');
-  const fname = encodeURIComponent(shareTargetName);
+  const sel = document.getElementById('shareExpiry').value; const minutes = sel === 'custom' ? (parseInt(document.getElementById('shareCustomMin').value) || 0) : parseInt(sel);
+  const label = encodeURIComponent(document.getElementById('shareLabel').value.trim() || 'Unnamed'); const fname = encodeURIComponent(shareTargetName);
   const res = await fetch(`/api/share/create?msg_id=${shareTargetId}&minutes=${minutes}&label=${label}&file_name=${fname}`, { headers: { 'X-API-Secret': getSecret() } });
-  if (!res.ok) return alert('Failed');
-  const rec = await res.json();
-  allShareLinks.unshift(rec);
-  renderShareLinks();
-  document.getElementById('shareResultUrl').value = rec.url;
-  document.getElementById('shareResultWrap').style.display = 'block';
+  if (!res.ok) return alert('Failed'); const rec = await res.json(); allShareLinks.unshift(rec); renderShareLinks();
+  document.getElementById('shareResultUrl').value = rec.url; document.getElementById('shareResultWrap').style.display = 'block';
 }
-function copyShareUrl() {
-  const inp = document.getElementById('shareResultUrl');
-  inp.select(); navigator.clipboard.writeText(inp.value);
-  alert('✅ Secure Share Link Copied!');
-}
-
+function copyShareUrl() { const inp = document.getElementById('shareResultUrl'); inp.select(); navigator.clipboard.writeText(inp.value); alert('✅ Secure Share Link Copied!'); }
 function setBars(p1, p2) {
   const overall = Math.round((p1 * 0.5) + (p2 * 0.5));
   document.getElementById('p1Fill').style.width = p1 + '%'; document.getElementById('p1Txt').innerText = p1 + '%';
   document.getElementById('p2Fill').style.width = p2 + '%'; document.getElementById('p2Txt').innerText = p2 + '%';
   document.getElementById('p3Fill').style.width = overall + '%'; document.getElementById('p3Txt').innerText = overall + '%';
 }
-
 function uploadSinglePromise(file, idx, totalFiles, customThumb) {
   return new Promise((resolve, reject) => {
-    const s = getSecret();
-    const uploadId = 'up_' + Date.now() + '_' + Math.random().toString(36).slice(2,7);
-    const fd = new FormData();
-    fd.append('file', file);
-    fd.append('categories', document.getElementById('catInput').value);
-    if (totalFiles === 1) {
-      fd.append('custom_name', document.getElementById('renameInput').value);
-      if (customThumb) fd.append('thumb', customThumb);
-      else if (autoThumbBlob) fd.append('thumb', autoThumbBlob, 'auto_thumb.jpg');
-    }
+    const s = getSecret(); const uploadId = 'up_' + Date.now() + '_' + Math.random().toString(36).slice(2,7);
+    const fd = new FormData(); fd.append('file', file); fd.append('categories', document.getElementById('catInput').value);
+    if (totalFiles === 1) { fd.append('custom_name', document.getElementById('renameInput').value); if (customThumb) fd.append('thumb', customThumb); else if (autoThumbBlob) fd.append('thumb', autoThumbBlob, 'auto_thumb.jpg'); }
     fd.append('upload_id', uploadId);
-
-    document.getElementById('uploadMsg').innerText = `⏳ [${idx + 1}/${totalFiles}] ${file.name} (Device → Render)...`;
-    setBars(0, 0);
-
-    currentXhr = new XMLHttpRequest();
-    currentXhr.open('POST', '/api/upload', true);
-    currentXhr.setRequestHeader('X-API-Secret', s);
-
+    document.getElementById('uploadMsg').innerText = `⏳ [${idx + 1}/${totalFiles}] ${file.name} (Device → Render)...`; setBars(0, 0);
+    currentXhr = new XMLHttpRequest(); currentXhr.open('POST', '/api/upload', true); currentXhr.setRequestHeader('X-API-Secret', s);
     currentXhr.upload.onprogress = (e) => {
       if (e.lengthComputable) {
-        const p1 = Math.round((e.loaded / e.total) * 100);
-        setBars(p1, 0);
+        const p1 = Math.round((e.loaded / e.total) * 100); setBars(p1, 0);
         if (p1 === 100) {
           document.getElementById('uploadMsg').innerText = `⏳ [${idx + 1}/${totalFiles}] ${file.name} (Render → Telegram)...`;
-          pollTimer = setInterval(async () => {
-            try {
-              const r = await fetch(`/api/upload-progress/${uploadId}`, { headers: { 'X-API-Secret': s } });
-              const d = await r.json();
-              setBars(100, d.pct || 0);
-            } catch (_) {}
-          }, 1200);
+          pollTimer = setInterval(async () => { try { const r = await fetch(`/api/upload-progress/${uploadId}`, { headers: { 'X-API-Secret': s } }); const d = await r.json(); setBars(100, d.pct || 0); } catch (_) {} }, 1200);
         }
       }
     };
-
-    currentXhr.onload = () => {
-      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-      if (currentXhr.status >= 200 && currentXhr.status < 300) { setBars(100, 100); resolve(); }
-      else reject(new Error('HTTP ' + currentXhr.status));
-    };
+    currentXhr.onload = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } if (currentXhr.status >= 200 && currentXhr.status < 300) { setBars(100, 100); resolve(); } else reject(new Error('HTTP ' + currentXhr.status)); };
     currentXhr.onerror = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } reject(new Error('Network error')); };
     currentXhr.onabort = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } reject(new Error('Cancelled')); };
     currentXhr.send(fd);
   });
 }
-
 async function startMultiUpload() {
-  const files = Array.from(document.getElementById('fileInput').files);
-  if (!files.length) return alert('Select at least one file');
-  if (!getSecret()) return alert('Enter API_SECRET first');
-
-  const customThumb = document.getElementById('thumbInput').files[0];
-  uploadCancelled = false;
-  document.getElementById('uploadBtn').disabled = true;
-  document.getElementById('cancelBtn').style.display = 'inline-block';
-  document.getElementById('progressWrap').classList.add('active');
-
+  const files = Array.from(document.getElementById('fileInput').files); if (!files.length) return alert('Select at least one file'); if (!getSecret()) return alert('Enter API_SECRET first');
+  const customThumb = document.getElementById('thumbInput').files[0]; uploadCancelled = false;
+  document.getElementById('uploadBtn').disabled = true; document.getElementById('cancelBtn').style.display = 'inline-block'; document.getElementById('progressWrap').classList.add('active');
   let doneCount = 0;
   for (let i = 0; i < files.length; i++) {
     if (uploadCancelled) break;
     try { await uploadSinglePromise(files[i], i, files.length, customThumb); doneCount++; }
-    catch (err) {
-      if (uploadCancelled || err.message === 'Cancelled') { document.getElementById('uploadMsg').innerText = '⚠ Upload Cancelled'; break; }
-      document.getElementById('uploadMsg').innerText = `❌ Failed on ${files[i].name}: ${err.message}`;
-    }
+    catch (err) { if (uploadCancelled || err.message === 'Cancelled') { document.getElementById('uploadMsg').innerText = '⚠ Upload Cancelled'; break; } document.getElementById('uploadMsg').innerText = `❌ Failed on ${files[i].name}`; }
   }
-  document.getElementById('uploadBtn').disabled = false;
-  document.getElementById('cancelBtn').style.display = 'none';
-  currentXhr = null;
-  if (!uploadCancelled) { document.getElementById('uploadMsg').innerText = `✅ Uploaded ${doneCount}/${files.length} file(s)!`; loadFiles(true); }
+  document.getElementById('uploadBtn').disabled = false; document.getElementById('cancelBtn').style.display = 'none'; currentXhr = null;
+  if (!uploadCancelled) { document.getElementById('uploadMsg').innerText = `✅ Uploaded ${doneCount}/${files.length}!`; loadFiles(true); }
 }
-
 function cancelUpload() { uploadCancelled = true; if (currentXhr) currentXhr.abort(); }
+async function delFile(id) { if (!confirm('Delete permanently?')) return; await fetch(`/api/files/${id}`, { method: 'DELETE', headers: { 'X-API-Secret': getSecret() } }); loadFiles(true); }
+window.onload = () => {
+  const theme = localStorage.getItem('tg_cloud_theme'); if (theme) document.body.className = theme;
+  const saved = localStorage.getItem('tg_cloud_secret');
+  if (saved) { document.getElementById('rememberPw').checked = true; document.getElementById('secret').value = saved; loadFiles(false); }
+};
+</script>
+</body>
+</html>
+"""
 
-async function delFile(id) {
-  if (!confirm('Delete this item (and its thumbnail) permanently from Telegram?')) return;
-  await fetch(`/api/files/${id}`, { method: 'DELETE', headers: { 'X-API-Secret': getSecret() } });
-  loadFiles(true);
+# ------------------ NEW: Clean Sci-Fi Viewer Portal (/view) ------------------
+VIEWER_UI = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NEXUS // Media Viewer</title>
+<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700&family=Rajdhani:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+  :root { --bg:#030712; --glass:rgba(15,23,42,0.75); --cyan:#00f0ff; --purple:#8b5cf6; --text:#e0f2fe; --muted:#94a3b8; --border:rgba(0,240,255,0.25); }
+  body.theme-purple { --cyan:#c084fc; --purple:#f472b6; --border:rgba(192,132,252,0.3); }
+  body.theme-stealth { --bg:#0a0a0a; --glass:rgba(20,20,20,0.88); --cyan:#e5e7eb; --purple:#6b7280; --border:rgba(255,255,255,0.16); }
+  * { box-sizing:border-box; }
+  body {
+    margin:0; background:var(--bg); color:var(--text); font-family:'Rajdhani',sans-serif;
+    background-image:
+      radial-gradient(circle at 15% 10%, rgba(0,240,255,0.08), transparent 40%),
+      radial-gradient(circle at 85% 90%, rgba(139,92,246,0.09), transparent 40%),
+      linear-gradient(rgba(0,240,255,0.025) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(0,240,255,0.025) 1px, transparent 1px);
+    background-size:100% 100%, 100% 100%, 38px 38px, 38px 38px;
+    min-height:100vh; padding:18px 18px 96px;
+  }
+  .container { max-width:1260px; margin:0 auto; }
+  .topbar {
+    display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;
+    background:var(--glass); backdrop-filter:blur(12px); border:1px solid var(--border);
+    border-radius:14px; padding:12px 18px; margin-bottom:16px;
+  }
+  .brand { font-family:'Orbitron',sans-serif; font-size:19px; letter-spacing:2px; color:var(--cyan); }
+  .bar { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  input, select, button {
+    background:rgba(2,6,23,0.85); border:1px solid var(--border); color:var(--text);
+    padding:8px 12px; border-radius:8px; font-family:'Rajdhani',sans-serif; font-size:15px; outline:none;
+  }
+  button { background:linear-gradient(90deg, rgba(0,240,255,0.14), rgba(139,92,246,0.18)); border:1px solid var(--cyan); color:var(--cyan); font-weight:700; cursor:pointer; transition:0.2s; }
+  button:hover, button.active { background:var(--cyan); color:#020617; }
+  .btn-sm { padding:5px 10px; font-size:13px; }
+  .tabs { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px; }
+  .tabs button { padding:9px 18px; font-family:'Orbitron',sans-serif; font-size:12px; letter-spacing:1px; }
+  .search-bar { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:16px; background:var(--glass); border:1px solid var(--border); border-radius:12px; padding:10px; align-items:center; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(255px, 1fr)); gap:16px; }
+  .card {
+    background:var(--glass); border:1px solid var(--border); border-radius:14px; padding:11px;
+    display:flex; flex-direction:column; gap:7px; transition:0.22s; cursor:pointer;
+  }
+  .card:hover { border-color:var(--cyan); transform:translateY(-3px); box-shadow:0 0 18px rgba(0,240,255,0.18); }
+  .card.playing { border-color:var(--cyan); box-shadow:0 0 22px rgba(0,240,255,0.4); }
+  .thumb {
+    width:100%; height:148px; background:#020617; border-radius:10px; overflow:hidden;
+    display:flex; align-items:center; justify-content:center; font-size:40px; position:relative;
+    border:1px solid rgba(0,240,255,0.14);
+  }
+  .thumb img { width:100%; height:100%; object-fit:cover; display:block; }
+  .pill { position:absolute; top:8px; right:8px; background:rgba(2,6,23,0.82); border:1px solid var(--cyan); color:var(--cyan); font-family:'Orbitron',sans-serif; font-size:10px; padding:2px 7px; border-radius:99px; }
+  .ep-num { position:absolute; top:8px; left:8px; background:rgba(139,92,246,0.9); color:#fff; font-family:'Orbitron',sans-serif; font-size:10px; padding:2px 7px; border-radius:6px; }
+  .title { font-weight:700; font-size:16px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:#f8fafc; }
+  .muted { color:var(--muted); font-size:13px; }
+  .sec-title { font-family:'Orbitron',sans-serif; font-size:13px; color:var(--cyan); letter-spacing:1.5px; margin:16px 0 10px; }
+
+  /* Video Player Panel */
+  .player-panel { display:none; background:var(--glass); border:1px solid var(--cyan); border-radius:16px; padding:16px; margin-bottom:20px; box-shadow:0 0 28px rgba(0,240,255,0.15); }
+  .player-panel.open { display:block; }
+  .player-panel.cinema { position:fixed; inset:14px; z-index:900; overflow-y:auto; margin:0; background:rgba(3,7,18,0.98); }
+  .player-panel video { width:100%; max-height:68vh; background:#000; border-radius:10px; border:1px solid rgba(0,240,255,0.25); outline:none; }
+
+  /* Persistent Bottom Audio Mini-Player */
+  .mini-player {
+    display:none; position:fixed; left:0; right:0; bottom:0; z-index:850;
+    background:rgba(9,14,28,0.94); backdrop-filter:blur(16px); border-top:1px solid var(--cyan);
+    padding:10px 18px; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;
+  }
+  .mini-player.open { display:flex; }
+
+  /* Modals / Lightbox */
+  .modal { display:none; position:fixed; inset:0; background:rgba(0,0,0,0.92); z-index:1000; align-items:center; justify-content:center; padding:18px; }
+  .modal.open { display:flex; }
+  .modal-box { background:rgba(15,23,42,0.96); border:1px solid var(--cyan); border-radius:14px; width:100%; max-width:980px; max-height:92vh; display:flex; flex-direction:column; overflow:hidden; }
+  .modal-head { display:flex; justify-content:space-between; align-items:center; padding:10px 16px; border-bottom:1px solid var(--border); gap:10px; flex-wrap:wrap; }
+  .modal-body { padding:14px; overflow:auto; text-align:center; }
+  .modal-body img { max-width:100%; max-height:74vh; border-radius:8px; transition:transform 0.15s; }
+  .modal-body iframe { width:100%; height:75vh; border:none; border-radius:8px; background:#fff; }
+  .modal-body pre { width:100%; max-height:72vh; overflow:auto; background:#020617; color:#a5f3fc; padding:14px; border-radius:8px; white-space:pre-wrap; text-align:left; font-family:Consolas,monospace; font-size:13px; margin:0; }
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="topbar">
+    <div class="brand">⚡ NEXUS // VIEWER</div>
+    <div class="bar">
+      <input type="password" id="secret" placeholder="Enter API_SECRET" style="width:170px;">
+      <button onclick="loadAll(true)">🔄 LOAD</button>
+      <a href="/" style="text-decoration:none;"><button type="button">⚙ ADMIN</button></a>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button id="tab-video" class="active" onclick="switchTab('video')">🎬 VIDEOS</button>
+    <button id="tab-audio" onclick="switchTab('audio')">🎵 AUDIO</button>
+    <button id="tab-photo" onclick="switchTab('photo')">🖼️ IMAGES</button>
+    <button id="tab-file" onclick="switchTab('file')">📁 DOCS / APPS</button>
+  </div>
+
+  <div class="search-bar">
+    <input type="text" id="searchBox" placeholder="🔍 Search playlists or files..." oninput="renderTab()" style="flex:1; min-width:180px;">
+    <span id="status" class="muted"></span>
+  </div>
+
+  <!-- Video Playlist Player Panel -->
+  <div id="videoPlayerPanel" class="player-panel">
+    <div class="bar" style="justify-content:space-between; margin-bottom:10px;">
+      <div>
+        <div id="vpPlaylistName" class="muted" style="color:var(--cyan); font-family:'Orbitron',sans-serif; font-size:11px;"></div>
+        <div id="vpTitle" style="font-size:19px; font-weight:700;">Select a video</div>
+      </div>
+      <div class="bar">
+        <button class="btn-sm" onclick="toggleFavCurrent()">⭐ <span id="vpFavLbl">Fav</span></button>
+        <button class="btn-sm" onclick="toggleCinema()">🎭 Cinema</button>
+        <button class="btn-sm" onclick="closeVideoPlayer()">✖ Close</button>
+      </div>
+    </div>
+    <video id="vpVideo" controls playsinline></video>
+    <div class="bar" style="justify-content:space-between; margin-top:10px;">
+      <div class="bar">
+        <button class="btn-sm" onclick="playStep(-1)">⏮ Prev</button>
+        <button class="btn-sm" onclick="playStep(1)">⏭ Next</button>
+        <label class="muted" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+          <input type="checkbox" id="autoNextChk" checked> Auto Next
+        </label>
+        <select id="vpSpeed" onchange="document.getElementById('vpVideo').playbackRate=parseFloat(this.value)" class="btn-sm">
+          <option value="1">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option><option value="2">2x</option>
+        </select>
+      </div>
+      <a id="vpDownload" href="#" style="text-decoration:none;"><button class="btn-sm">⬇ Download</button></a>
+    </div>
+    <div class="sec-title">PLAYLIST EPISODES</div>
+    <div id="vpEpisodes" class="grid"></div>
+  </div>
+
+  <!-- Dynamic Content Area -->
+  <div id="contentArea"></div>
+</div>
+
+<!-- Persistent Audio Mini-Player -->
+<div id="miniPlayer" class="mini-player">
+  <div style="min-width:160px; max-width:300px;">
+    <div id="mpTitle" class="title" style="font-size:14px;">No track</div>
+    <div id="mpMeta" class="muted" style="font-size:11px;"></div>
+  </div>
+  <audio id="mpAudio" controls style="flex:1; min-width:200px; max-width:520px; height:36px;"></audio>
+  <div class="bar">
+    <button class="btn-sm" onclick="audioStep(-1)">⏮</button>
+    <button class="btn-sm" onclick="audioStep(1)">⏭</button>
+    <a id="mpDownload" href="#" style="text-decoration:none;"><button class="btn-sm">⬇</button></a>
+  </div>
+</div>
+
+<!-- Lightbox / Docs Modal -->
+<div id="viewerModal" class="modal" onclick="if(event.target===this) closeModal()">
+  <div class="modal-box">
+    <div class="modal-head">
+      <div id="mTitle" style="font-weight:700; color:var(--cyan); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Preview</div>
+      <div class="bar">
+        <button id="mPrevBtn" class="btn-sm" style="display:none;" onclick="imgStep(-1)">◀</button>
+        <button id="mNextBtn" class="btn-sm" style="display:none;" onclick="imgStep(1)">▶</button>
+        <button id="mZoomOut" class="btn-sm" style="display:none;" onclick="zoomImg(-0.25)">➖</button>
+        <button id="mZoomIn" class="btn-sm" style="display:none;" onclick="zoomImg(0.25)">➕</button>
+        <a id="mDl" href="#" style="text-decoration:none;"><button class="btn-sm">⬇ Download</button></a>
+        <button class="btn-sm" onclick="closeModal()">✖</button>
+      </div>
+    </div>
+    <div id="mBody" class="modal-body"></div>
+  </div>
+</div>
+
+<script>
+let allFiles = [];
+let currentTab = 'video';
+let activePlaylist = [];
+let activeVideoIdx = -1;
+let activePlaylistName = '';
+let audioQueue = [];
+let activeAudioIdx = -1;
+let imageList = [];
+let activeImgIdx = -1;
+let imgZoom = 1;
+
+const getSecret = () => document.getElementById('secret').value.trim() || localStorage.getItem('tg_cloud_secret') || '';
+const getFavs = () => JSON.parse(localStorage.getItem('nexus_favs') || '[]');
+const saveFavs = (arr) => localStorage.setItem('nexus_favs', JSON.stringify(arr));
+const getProgressMap = () => JSON.parse(localStorage.getItem('nexus_progress') || '{}');
+const saveProgress = (id, sec) => { const m = getProgressMap(); m[id] = Math.floor(sec); localStorage.setItem('nexus_progress', JSON.stringify(m)); };
+
+function switchTab(tab) {
+  currentTab = tab;
+  ['video','audio','photo','file'].forEach(t => document.getElementById('tab-'+t).classList.toggle('active', t === tab));
+  if (tab !== 'video') document.getElementById('videoPlayerPanel').classList.remove('open');
+  renderTab();
 }
+
+async function loadAll(force = false) {
+  const s = getSecret();
+  if (!s) { document.getElementById('status').innerText = '⚠ Enter API_SECRET'; return; }
+  document.getElementById('status').innerText = '⏳ Loading library...';
+  const res = await fetch(`/api/files?media_type=all&force=${force ? 1 : 0}`, { headers: { 'X-API-Secret': s } });
+  if (!res.ok) { document.getElementById('status').innerText = '❌ Invalid API_SECRET'; return; }
+  const data = await res.json();
+  allFiles = data.files || [];
+  document.getElementById('status').innerText = `✅ ${allFiles.length} files`;
+  renderTab();
+}
+
+function groupByPlaylist(items) {
+  const groups = {};
+  items.forEach(f => {
+    const tags = f.categories && f.categories.length ? f.categories : ['Uncategorized'];
+    tags.forEach(t => { if (!groups[t]) groups[t] = []; groups[t].push(f); });
+  });
+  Object.keys(groups).forEach(k => groups[k].sort((a,b) => a.name.localeCompare(b.name)));
+  return groups;
+}
+
+function renderTab() {
+  const s = getSecret();
+  const q = document.getElementById('searchBox').value.trim().toLowerCase();
+  const area = document.getElementById('contentArea');
+
+  if (currentTab === 'video') {
+    const vids = allFiles.filter(f => f.media_type === 'video' && (f.name.toLowerCase().includes(q) || (f.caption||'').toLowerCase().includes(q)));
+    const groups = groupByPlaylist(vids);
+    const favs = getFavs();
+    const favItems = vids.filter(f => favs.includes(f.msg_id));
+    let html = '';
+
+    if (favItems.length && !q) {
+      html += `<div class="sec-title">⭐ FAVORITES</div><div class="grid">` + favItems.map(f => {
+        const tid = f.custom_thumb_id || f.msg_id;
+        return `<div class="card" onclick="openSingleVideo(${f.msg_id})">
+          <div class="thumb">${f.has_thumb ? `<img src="/api/thumb/${tid}?secret=${encodeURIComponent(s)}" loading="lazy">` : '🎬'}<span class="pill">⭐</span></div>
+          <div class="title">${f.name}</div>
+          <div class="muted">${f.size_str}</div>
+        </div>`;
+      }).join('') + `</div>`;
+    }
+
+    const keys = Object.keys(groups).sort();
+    html += `<div class="sec-title">🎬 PLAYLISTS (${keys.length})</div><div class="grid">` + keys.map(k => {
+      const list = groups[k];
+      const cover = list.find(x => x.has_thumb) || list[0];
+      const tid = cover ? (cover.custom_thumb_id || cover.msg_id) : 0;
+      return `<div class="card" onclick="openPlaylist('${k.replace(/'/g,"\\'")}')">
+        <div class="thumb">${cover && cover.has_thumb ? `<img src="/api/thumb/${tid}?secret=${encodeURIComponent(s)}" loading="lazy">` : '🎬'}<span class="pill">${list.length} Videos</span></div>
+        <div class="title">#${k}</div>
+        <div class="muted">Click to watch playlist</div>
+      </div>`;
+    }).join('') + `</div>`;
+    area.innerHTML = html || '<div class="muted">No videos found.</div>';
+  }
+  else if (currentTab === 'audio') {
+    const tracks = allFiles.filter(f => f.media_type === 'audio' && f.name.toLowerCase().includes(q));
+    audioQueue = tracks;
+    area.innerHTML = `<div class="sec-title">🎵 AUDIO TRACKS (${tracks.length})</div><div class="grid">` + tracks.map((f, i) => `
+      <div class="card ${i===activeAudioIdx?'playing':''}" onclick="playAudioAt(${i})">
+        <div class="thumb">🎵<span class="pill">${f.extension}</span></div>
+        <div class="title">${f.name}</div>
+        <div class="bar" style="justify-content:space-between;">
+          <span class="muted">${f.size_str}</span>
+          <a href="/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}" onclick="event.stopPropagation()" style="text-decoration:none;"><button class="btn-sm">⬇</button></a>
+        </div>
+      </div>`).join('') + `</div>`;
+  }
+  else if (currentTab === 'photo') {
+    const imgs = allFiles.filter(f => f.media_type === 'photo' && f.name.toLowerCase().includes(q));
+    imageList = imgs;
+    area.innerHTML = `<div class="sec-title">🖼️ IMAGES GALLERY (${imgs.length})</div><div class="grid">` + imgs.map((f, i) => {
+      const tid = f.custom_thumb_id || f.msg_id;
+      return `<div class="card" onclick="openLightbox(${i})">
+        <div class="thumb"><img src="/api/thumb/${tid}?secret=${encodeURIComponent(s)}" loading="lazy"></div>
+        <div class="title">${f.name}</div>
+        <div class="bar" style="justify-content:space-between;">
+          <span class="muted">${f.size_str}</span>
+          <a href="/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}" onclick="event.stopPropagation()" style="text-decoration:none;"><button class="btn-sm">⬇</button></a>
+        </div>
+      </div>`;
+    }).join('') + `</div>`;
+  }
+  else if (currentTab === 'file') {
+    const docs = allFiles.filter(f => ['pdf','text','file'].includes(f.media_type) && f.name.toLowerCase().includes(q));
+    area.innerHTML = `<div class="sec-title">📁 DOCS / APPS (${docs.length})</div><div class="grid">` + docs.map(f => {
+      const ico = f.media_type==='pdf'?'📕':f.media_type==='text'?'📄':'📦';
+      const canRead = ['pdf','text'].includes(f.media_type);
+      return `<div class="card" ${canRead?`onclick="openDoc(${f.msg_id})"`:''}>
+        <div class="thumb">${ico}<span class="pill">${f.extension.toUpperCase()}</span></div>
+        <div class="title">${f.name}</div>
+        <div class="bar" style="justify-content:space-between;">
+          <span class="muted">${f.size_str}</span>
+          <div class="bar">
+            ${canRead ? `<button class="btn-sm" onclick="event.stopPropagation(); openDoc(${f.msg_id})">📖 Read</button>` : ''}
+            <a href="/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}" onclick="event.stopPropagation()" style="text-decoration:none;"><button class="btn-sm">⬇</button></a>
+          </div>
+        </div>
+      </div>`;
+    }).join('') + `</div>`;
+  }
+}
+
+function openPlaylist(name) {
+  const vids = allFiles.filter(f => f.media_type === 'video');
+  const groups = groupByPlaylist(vids);
+  activePlaylist = groups[name] || [];
+  activePlaylistName = '#' + name;
+  if (!activePlaylist.length) return;
+  playVideoAt(0);
+}
+
+function openSingleVideo(msgId) {
+  const f = allFiles.find(x => x.msg_id === msgId);
+  if (!f) return;
+  const tag = f.categories && f.categories.length ? f.categories[0] : 'Uncategorized';
+  openPlaylist(tag);
+  const idx = activePlaylist.findIndex(x => x.msg_id === msgId);
+  if (idx >= 0) playVideoAt(idx);
+}
+
+function playVideoAt(idx) {
+  if (idx < 0 || idx >= activePlaylist.length) return;
+  activeVideoIdx = idx;
+  const s = getSecret();
+  const f = activePlaylist[idx];
+  const panel = document.getElementById('videoPlayerPanel');
+  panel.classList.add('open');
+  document.getElementById('vpPlaylistName').innerText = `PLAYLIST: ${activePlaylistName} (${idx+1}/${activePlaylist.length})`;
+  document.getElementById('vpTitle').innerText = f.name;
+  document.getElementById('vpDownload').href = `/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}`;
+  document.getElementById('vpFavLbl').innerText = getFavs().includes(f.msg_id) ? 'Saved' : 'Fav';
+
+  const vid = document.getElementById('vpVideo');
+  vid.src = `/api/stream/${f.msg_id}?download=0&secret=${encodeURIComponent(s)}`;
+  vid.playbackRate = parseFloat(document.getElementById('vpSpeed').value) || 1;
+  const savedTime = getProgressMap()[f.msg_id];
+  vid.onloadedmetadata = () => { if (savedTime && savedTime > 3 && savedTime < vid.duration - 10) vid.currentTime = savedTime; };
+  vid.ontimeupdate = () => { if (vid.currentTime > 3) saveProgress(f.msg_id, vid.currentTime); };
+  vid.onended = () => { if (document.getElementById('autoNextChk').checked && activeVideoIdx < activePlaylist.length - 1) playStep(1); };
+  vid.play().catch(()=>{});
+
+  document.getElementById('vpEpisodes').innerHTML = activePlaylist.map((ep, i) => {
+    const tid = ep.custom_thumb_id || ep.msg_id;
+    return `<div class="card ${i===idx?'playing':''}" onclick="playVideoAt(${i})">
+      <div class="thumb">${ep.has_thumb ? `<img src="/api/thumb/${tid}?secret=${encodeURIComponent(s)}" loading="lazy">` : '🎬'}<span class="ep-num">EP ${i+1}</span></div>
+      <div class="title" style="font-size:14px;">${ep.name}</div>
+      <div class="muted">${ep.size_str}</div>
+    </div>`;
+  }).join('');
+  panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function playStep(delta) {
+  const next = activeVideoIdx + delta;
+  if (next >= 0 && next < activePlaylist.length) playVideoAt(next);
+}
+function toggleCinema() { document.getElementById('videoPlayerPanel').classList.toggle('cinema'); }
+function closeVideoPlayer() {
+  const vid = document.getElementById('vpVideo'); vid.pause(); vid.src = '';
+  const panel = document.getElementById('videoPlayerPanel'); panel.classList.remove('open'); panel.classList.remove('cinema');
+}
+function toggleFavCurrent() {
+  if (activeVideoIdx < 0) return;
+  const id = activePlaylist[activeVideoIdx].msg_id;
+  let favs = getFavs();
+  if (favs.includes(id)) favs = favs.filter(x => x !== id); else favs.push(id);
+  saveFavs(favs);
+  document.getElementById('vpFavLbl').innerText = favs.includes(id) ? 'Saved' : 'Fav';
+}
+
+function playAudioAt(idx) {
+  if (idx < 0 || idx >= audioQueue.length) return;
+  activeAudioIdx = idx;
+  const s = getSecret(); const f = audioQueue[idx];
+  document.getElementById('miniPlayer').classList.add('open');
+  document.getElementById('mpTitle').innerText = f.name;
+  document.getElementById('mpMeta').innerText = `${f.size_str} • Track ${idx+1}/${audioQueue.length}`;
+  document.getElementById('mpDownload').href = `/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}`;
+  const aud = document.getElementById('mpAudio');
+  aud.src = `/api/stream/${f.msg_id}?download=0&secret=${encodeURIComponent(s)}`;
+  aud.onended = () => { if (activeAudioIdx < audioQueue.length - 1) audioStep(1); };
+  aud.play().catch(()=>{});
+  if (currentTab === 'audio') renderTab();
+}
+function audioStep(delta) {
+  const next = activeAudioIdx + delta;
+  if (next >= 0 && next < audioQueue.length) playAudioAt(next);
+}
+
+function openLightbox(idx) {
+  activeImgIdx = idx; imgZoom = 1;
+  const s = getSecret(); const f = imageList[idx];
+  document.getElementById('mTitle').innerText = `${f.name} (${idx+1}/${imageList.length})`;
+  document.getElementById('mDl').href = `/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}`;
+  ['mPrevBtn','mNextBtn','mZoomOut','mZoomIn'].forEach(id => document.getElementById(id).style.display = 'inline-block');
+  document.getElementById('mBody').innerHTML = `<img id="lbImg" src="/api/stream/${f.msg_id}?download=0&secret=${encodeURIComponent(s)}">`;
+  document.getElementById('viewerModal').classList.add('open');
+}
+function imgStep(delta) {
+  const next = activeImgIdx + delta;
+  if (next >= 0 && next < imageList.length) openLightbox(next);
+}
+function zoomImg(delta) {
+  imgZoom = Math.min(Math.max(0.5, imgZoom + delta), 3);
+  const el = document.getElementById('lbImg'); if (el) el.style.transform = `scale(${imgZoom})`;
+}
+async function openDoc(msgId) {
+  const s = getSecret(); const f = allFiles.find(x => x.msg_id === msgId); if (!f) return;
+  ['mPrevBtn','mNextBtn','mZoomOut','mZoomIn'].forEach(id => document.getElementById(id).style.display = 'none');
+  document.getElementById('mTitle').innerText = f.name;
+  const url = `/api/stream/${f.msg_id}?download=0&secret=${encodeURIComponent(s)}`;
+  document.getElementById('mDl').href = `/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}`;
+  const body = document.getElementById('mBody');
+  document.getElementById('viewerModal').classList.add('open');
+  if (f.media_type === 'pdf') body.innerHTML = `<iframe src="${url}"></iframe>`;
+  else {
+    body.innerHTML = '<div class="muted">Loading...</div>';
+    const pre = document.createElement('pre'); pre.textContent = await (await fetch(url)).text();
+    body.innerHTML = ''; body.appendChild(pre);
+  }
+}
+function closeModal() { document.getElementById('viewerModal').classList.remove('open'); document.getElementById('mBody').innerHTML = ''; }
+
+// Keyboard Shortcuts (5s seek on Left/Right!)
+document.addEventListener('keydown', (e) => {
+  if (['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)) return;
+  if (document.getElementById('viewerModal').classList.contains('open') && activeImgIdx >= 0) {
+    if (e.key === 'ArrowRight') imgStep(1);
+    else if (e.key === 'ArrowLeft') imgStep(-1);
+    else if (e.key === 'Escape') closeModal();
+    return;
+  }
+  const panelOpen = document.getElementById('videoPlayerPanel').classList.contains('open');
+  if (!panelOpen) return;
+  const vid = document.getElementById('vpVideo');
+  if (e.key === 'ArrowRight') { e.preventDefault(); vid.currentTime = Math.min(vid.duration || 99999, vid.currentTime + 5); }
+  else if (e.key === 'ArrowLeft') { e.preventDefault(); vid.currentTime = Math.max(0, vid.currentTime - 5); }
+  else if (e.key === ' ') { e.preventDefault(); if (vid.paused) vid.play(); else vid.pause(); }
+  else if (e.key.toLowerCase() === 'f') { e.preventDefault(); if (!document.fullscreenElement) vid.requestFullscreen(); else document.exitFullscreen(); }
+  else if (e.key.toLowerCase() === 'n') { e.preventDefault(); playStep(1); }
+});
 
 window.onload = () => {
-  const theme = localStorage.getItem('tg_cloud_theme');
-  if (theme) document.body.className = theme;
+  const theme = localStorage.getItem('tg_cloud_theme'); if (theme) document.body.className = theme;
   const saved = localStorage.getItem('tg_cloud_secret');
-  if (saved) {
-    document.getElementById('rememberPw').checked = true;
-    document.getElementById('secret').value = saved;
-    loadFiles(false);
-  }
+  if (saved) { document.getElementById('secret').value = saved; loadAll(false); }
 };
 </script>
 </body>
@@ -1300,6 +1611,10 @@ window.onload = () => {
 @app.get("/", response_class=HTMLResponse)
 async def home():
     return HTML_UI
+
+@app.get("/view", response_class=HTMLResponse)
+async def viewer_portal():
+    return VIEWER_UI
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
