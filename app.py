@@ -4,12 +4,11 @@ import time
 import hmac
 import hashlib
 import uuid
-import asyncio
 from urllib.parse import quote
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Request, Query, Header, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, Request, Query, Header, UploadFile, File, Form, Body
 from fastapi.responses import HTMLResponse, StreamingResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from telethon import TelegramClient
@@ -30,8 +29,10 @@ if SESSION_STRING:
 else:
     tg_client = TelegramClient("bot_session", API_ID, API_HASH)
 
-# In-memory upload progress tracker (Render -> Telegram)
+# In-memory upload progress tracker & 30s channel cache
 upload_progress_map = {}
+channel_cache = {"ts": 0, "raw_items": [], "notes": [], "custom_thumbs": {}, "all_cats": [], "all_exts": [], "stats": {}}
+CACHE_TTL = 30
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -44,7 +45,7 @@ async def lifespan(app: FastAPI):
     yield
     await tg_client.disconnect()
 
-app = FastAPI(title="NEXUS // Personal Telegram Cloud", lifespan=lifespan)
+app = FastAPI(title="NEXUS // Personal Telegram Cloud Pro", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -59,6 +60,9 @@ TEXT_EXTS = {
     ".txt", ".json", ".py", ".js", ".ts", ".html", ".css", ".md",
     ".csv", ".log", ".xml", ".yaml", ".yml", ".ini", ".env", ".sh", ".sql"
 }
+
+def invalidate_cache():
+    channel_cache["ts"] = 0
 
 def verify_secret(secret: Optional[str]):
     if secret != API_SECRET:
@@ -114,19 +118,12 @@ def extract_categories(caption: str):
         return []
     return [c for c in re.findall(r"#(\w+)", caption) if not c.startswith("THUMB_FOR_")]
 
-# ------------------ Live Channel API ------------------
-@app.get("/api/files")
-async def list_channel_files(
-    media_type: Optional[str] = None,
-    category: Optional[str] = None,
-    limit: int = 300,
-    x_api_secret: Optional[str] = Header(None)
-):
-    verify_secret(x_api_secret)
-    if not CHANNEL_ID:
-        raise HTTPException(status_code=500, detail="CHANNEL_ID is not set")
+async def scan_channel(force: bool = False, limit: int = 500):
+    now = time.time()
+    if not force and channel_cache["ts"] > 0 and (now - channel_cache["ts"] < CACHE_TTL):
+        return
 
-    custom_thumbs = {}  # target_msg_id -> thumb_msg_id
+    custom_thumbs = {}  # target_msg_id -> [thumb_msg_ids]
     raw_items = []
     notes = []
     all_cats = set()
@@ -135,15 +132,12 @@ async def list_channel_files(
 
     async for msg in tg_client.iter_messages(CHANNEL_ID, limit=limit):
         txt = msg.text or ""
-        # Detect hidden custom thumbnail messages
         m_thumb = re.search(r"#THUMB_FOR_(\d+)", txt)
         if m_thumb and msg.media:
             target_id = int(m_thumb.group(1))
-            if target_id not in custom_thumbs:
-                custom_thumbs[target_id] = msg.id
+            custom_thumbs.setdefault(target_id, []).append(msg.id)
             continue
 
-        # Option B: Text-only messages (Notes / Texts)
         if not msg.media or not (msg.document or msg.photo):
             if txt.strip():
                 notes.append({
@@ -195,18 +189,42 @@ async def list_channel_files(
             "custom_thumb_id": None
         })
 
-    # Attach custom thumbnails
     for item in raw_items:
-        cid = custom_thumbs.get(item["msg_id"])
-        if cid:
-            item["custom_thumb_id"] = cid
+        tlist = custom_thumbs.get(item["msg_id"])
+        if tlist:
+            item["custom_thumb_id"] = tlist[0]  # newest first
             item["has_thumb"] = True
 
+    stats["total_size_str"] = format_size(stats["total_bytes"])
+    channel_cache.update({
+        "ts": now,
+        "raw_items": raw_items,
+        "notes": notes,
+        "custom_thumbs": custom_thumbs,
+        "all_cats": sorted(list(all_cats)),
+        "all_exts": sorted(list(all_exts)),
+        "stats": stats
+    })
+
+# ------------------ Live Channel API ------------------
+@app.get("/api/files")
+async def list_channel_files(
+    media_type: Optional[str] = None,
+    category: Optional[str] = None,
+    force: int = Query(0),
+    x_api_secret: Optional[str] = Header(None)
+):
+    verify_secret(x_api_secret)
+    if not CHANNEL_ID:
+        raise HTTPException(status_code=500, detail="CHANNEL_ID is not set")
+
+    await scan_channel(force=bool(force))
+
     if media_type == "note":
-        result = notes
+        result = channel_cache["notes"]
     else:
         result = []
-        for item in raw_items:
+        for item in channel_cache["raw_items"]:
             if media_type and media_type != "all":
                 if media_type == "file" and item["media_type"] not in ["file", "pdf", "text"]:
                     continue
@@ -219,13 +237,38 @@ async def list_channel_files(
                     continue
             result.append(item)
 
-    stats["total_size_str"] = format_size(stats["total_bytes"])
     return {
         "files": result,
-        "categories": sorted(list(all_cats)),
-        "extensions": sorted(list(all_exts)),
-        "stats": stats
+        "categories": channel_cache["all_cats"],
+        "extensions": channel_cache["all_exts"],
+        "stats": channel_cache["stats"],
+        "cached_age": int(time.time() - channel_cache["ts"])
     }
+
+@app.post("/api/note")
+async def create_note(
+    payload: dict = Body(...),
+    x_api_secret: Optional[str] = Header(None)
+):
+    verify_secret(x_api_secret)
+    text = (payload.get("text") or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Note text is empty")
+    msg = await tg_client.send_message(CHANNEL_ID, text)
+    invalidate_cache()
+    return {"status": "created", "msg_id": msg.id}
+
+@app.patch("/api/files/{msg_id}")
+async def edit_caption(
+    msg_id: int,
+    payload: dict = Body(...),
+    x_api_secret: Optional[str] = Header(None)
+):
+    verify_secret(x_api_secret)
+    new_caption = (payload.get("caption") or "").strip()
+    await tg_client.edit_message(CHANNEL_ID, msg_id, new_caption)
+    invalidate_cache()
+    return {"status": "updated", "msg_id": msg_id}
 
 @app.get("/api/thumb/{msg_id}")
 async def get_thumbnail(
@@ -263,6 +306,14 @@ async def upload_custom_thumbnail(
     x_api_secret: Optional[str] = Header(None)
 ):
     verify_secret(x_api_secret)
+    # Auto-delete old custom thumbnails for this message
+    old_thumbs = channel_cache.get("custom_thumbs", {}).get(target_msg_id, [])
+    if old_thumbs:
+        try:
+            await tg_client.delete_messages(CHANNEL_ID, old_thumbs)
+        except Exception:
+            pass
+
     temp_path = f"/tmp/thumb_{target_msg_id}_{uuid.uuid4().hex}.jpg"
     try:
         content = await thumb.read()
@@ -274,6 +325,7 @@ async def upload_custom_thumbnail(
             caption=f"#THUMB_FOR_{target_msg_id}",
             force_document=False
         )
+        invalidate_cache()
         return {"status": "ok", "thumb_msg_id": msg.id, "target_msg_id": target_msg_id}
     finally:
         if os.path.exists(temp_path):
@@ -298,7 +350,6 @@ async def upload_to_channel(
 ):
     verify_secret(x_api_secret)
     final_name = (custom_name.strip() or file.filename or "uploaded_file")
-    # Preserve extension if user removed it
     orig_ext = os.path.splitext(file.filename or "")[1]
     if orig_ext and not os.path.splitext(final_name)[1]:
         final_name += orig_ext
@@ -326,12 +377,7 @@ async def upload_to_channel(
 
         def progress_cb(current, total):
             pct = int((current / total) * 100) if total else 0
-            upload_progress_map[uid] = {
-                "pct": pct,
-                "current": current,
-                "total": total,
-                "status": "uploading_tg"
-            }
+            upload_progress_map[uid] = {"pct": pct, "current": current, "total": total, "status": "uploading_tg"}
 
         tags = " ".join([f"#{c.strip()}" for c in categories.split(",") if c.strip()])
         caption = f"{safe_name}\n{tags}".strip()
@@ -346,7 +392,6 @@ async def upload_to_channel(
             attributes=[DocumentAttributeFilename(safe_name)]
         )
 
-        # Also save custom/auto thumbnail as hidden message for guaranteed preview
         if thumb_path and os.path.exists(thumb_path):
             await tg_client.send_file(
                 CHANNEL_ID,
@@ -356,6 +401,7 @@ async def upload_to_channel(
             )
 
         upload_progress_map[uid] = {"pct": 100, "current": total_written, "total": total_written, "status": "done"}
+        invalidate_cache()
         return {"status": "uploaded", "msg_id": msg.id, "name": safe_name}
     except Exception as e:
         upload_progress_map[uid] = {"pct": 0, "current": 0, "total": 0, "status": f"error: {str(e)}"}
@@ -369,13 +415,19 @@ async def upload_to_channel(
 @app.delete("/api/files/{msg_id}")
 async def delete_from_channel(msg_id: int, x_api_secret: Optional[str] = Header(None)):
     verify_secret(x_api_secret)
-    await tg_client.delete_messages(CHANNEL_ID, msg_id)
-    return {"status": "deleted"}
+    to_delete = [msg_id]
+    # Auto-clean associated custom thumbnails (no orphan files)
+    old_thumbs = channel_cache.get("custom_thumbs", {}).get(msg_id, [])
+    if old_thumbs:
+        to_delete.extend(old_thumbs)
+    await tg_client.delete_messages(CHANNEL_ID, to_delete)
+    invalidate_cache()
+    return {"status": "deleted", "deleted_ids": to_delete}
 
 @app.get("/api/share/create")
 async def create_share_link(
     msg_id: int,
-    minutes: int = Query(0),  # 0 = No Limit (forever)
+    minutes: int = Query(0),
     request: Request = None,
     x_api_secret: Optional[str] = Header(None)
 ):
@@ -512,17 +564,37 @@ async def shared_page(msg_id: int, exp: int = Query(...), sig: str = Query(...))
   body {{ margin:0; min-height:100vh; background:#030712; background-image:linear-gradient(rgba(0,240,255,0.04) 1px,transparent 1px),linear-gradient(90deg,rgba(0,240,255,0.04) 1px,transparent 1px); background-size:40px 40px; color:#e0f2fe; font-family:'Rajdhani',sans-serif; display:flex; align-items:center; justify-content:center; padding:20px; }}
   .panel {{ width:100%; max-width:920px; background:rgba(15,23,42,0.78); backdrop-filter:blur(14px); border:1px solid rgba(0,240,255,0.4); box-shadow:0 0 30px rgba(0,240,255,0.15); border-radius:16px; padding:22px; text-align:center; }}
   h2 {{ font-family:'Orbitron',sans-serif; margin:0 0 6px; font-size:18px; color:#00f0ff; word-break:break-all; }}
-  .meta {{ font-size:14px; color:#94a3b8; margin-bottom:16px; }}
+  .meta {{ font-size:14px; color:#94a3b8; margin-bottom:10px; }}
+  .timer {{ display:inline-block; font-family:'Orbitron',sans-serif; font-size:13px; color:#fbbf24; border:1px solid rgba(251,191,36,0.4); padding:4px 12px; border-radius:99px; margin-bottom:14px; }}
   .btn {{ display:inline-block; margin-top:16px; padding:12px 28px; background:linear-gradient(90deg,#00f0ff,#8b5cf6); color:#020617; font-family:'Orbitron',sans-serif; font-weight:700; text-decoration:none; border-radius:8px; letter-spacing:1px; }}
 </style>
 </head>
 <body>
-  <div class="panel">
+  <div id="panel" class="panel">
     <h2>{fname}</h2>
-    <div class="meta">{size_str} • {ext} • LINK EXPIRES: {exp_label}</div>
+    <div class="meta">{size_str} • {ext} • EXPIRES: {exp_label}</div>
+    <div id="countdown" class="timer">⏳ {'UNLIMITED ACCESS' if exp == 0 else 'CALCULATING...'}</div>
     {preview}
     <div><a class="btn" href="{dl_url}">⬇ DOWNLOAD FILE</a></div>
   </div>
+  <script>
+    const exp = {exp};
+    if (exp > 0) {{
+      const tick = () => {{
+        const left = exp - Math.floor(Date.now() / 1000);
+        if (left <= 0) {{
+          document.body.innerHTML = '<div style="color:#ff4d6d;font-family:monospace;text-align:center;"><h1>⛔ 403 // ACCESS DENIED</h1><p>This secure share link has expired.</p></div>';
+          return;
+        }}
+        const h = Math.floor(left / 3600);
+        const m = Math.floor((left % 3600) / 60);
+        const s = left % 60;
+        document.getElementById('countdown').innerText = `⏳ EXPIRES IN ${{String(h).padStart(2,'0')}}:${{String(m).padStart(2,'0')}}:${{String(s).padStart(2,'0')}}`;
+      }};
+      tick();
+      setInterval(tick, 1000);
+    }}
+  </script>
 </body>
 </html>"""
 
@@ -545,13 +617,15 @@ HTML_UI = """<!DOCTYPE html>
     --muted: #94a3b8;
     --border: rgba(0, 240, 255, 0.25);
   }
+  body.theme-purple { --cyan: #c084fc; --purple: #f472b6; --border: rgba(192, 132, 252, 0.3); }
+  body.theme-stealth { --bg: #0a0a0a; --glass: rgba(20, 20, 20, 0.85); --cyan: #e5e7eb; --purple: #6b7280; --border: rgba(255, 255, 255, 0.16); }
   * { box-sizing: border-box; }
   body {
     margin: 0;
     background: var(--bg);
     background-image:
-      radial-gradient(circle at 15% 15%, rgba(0,240,255,0.08), transparent 40%),
-      radial-gradient(circle at 85% 85%, rgba(139,92,246,0.1), transparent 40%),
+      radial-gradient(circle at 15% 15%, rgba(0,240,255,0.07), transparent 40%),
+      radial-gradient(circle at 85% 85%, rgba(139,92,246,0.09), transparent 40%),
       linear-gradient(rgba(0,240,255,0.03) 1px, transparent 1px),
       linear-gradient(90deg, rgba(0,240,255,0.03) 1px, transparent 1px);
     background-size: 100% 100%, 100% 100%, 38px 38px, 38px 38px;
@@ -567,27 +641,27 @@ HTML_UI = """<!DOCTYPE html>
     border: 1px solid var(--border); border-radius: 14px; padding: 14px 18px;
     box-shadow: 0 0 22px rgba(0,240,255,0.08); margin-bottom: 18px;
   }
-  .brand { font-family: 'Orbitron', sans-serif; font-size: 20px; letter-spacing: 2px; color: var(--cyan); text-shadow: 0 0 12px rgba(0,240,255,0.5); }
+  .brand { font-family: 'Orbitron', sans-serif; font-size: 20px; letter-spacing: 2px; color: var(--cyan); text-shadow: 0 0 12px rgba(0,240,255,0.4); }
   .bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-  input, select, button {
+  input, select, button, textarea {
     background: rgba(2, 6, 23, 0.8); border: 1px solid var(--border); color: var(--text);
     padding: 9px 12px; border-radius: 8px; font-family: 'Rajdhani', sans-serif; font-size: 15px; outline: none;
   }
-  input:focus, select:focus { border-color: var(--cyan); box-shadow: 0 0 10px rgba(0,240,255,0.3); }
+  input:focus, select:focus, textarea:focus { border-color: var(--cyan); box-shadow: 0 0 10px rgba(0,240,255,0.3); }
   button {
-    background: linear-gradient(90deg, rgba(0,240,255,0.18), rgba(139,92,246,0.22));
+    background: linear-gradient(90deg, rgba(0,240,255,0.16), rgba(139,92,246,0.2));
     border: 1px solid var(--cyan); color: var(--cyan); font-weight: 700; cursor: pointer;
     letter-spacing: 0.5px; transition: 0.2s;
   }
-  button:hover { background: var(--cyan); color: #020617; box-shadow: 0 0 14px rgba(0,240,255,0.5); }
+  button:hover { background: var(--cyan); color: #020617; }
   button:disabled { opacity: 0.4; cursor: not-allowed; }
   .btn-danger { border-color: var(--danger); color: var(--danger); background: rgba(255,42,109,0.1); }
-  .btn-danger:hover { background: var(--danger); color: #fff; box-shadow: 0 0 12px rgba(255,42,109,0.5); }
+  .btn-danger:hover { background: var(--danger); color: #fff; }
   .btn-sm { padding: 5px 9px; font-size: 13px; }
   .pw-wrap { position: relative; display: flex; align-items: center; }
   .pw-wrap input { padding-right: 36px; width: 190px; }
   .pw-eye { position: absolute; right: 8px; background: none; border: none; color: var(--cyan); padding: 2px; cursor: pointer; font-size: 15px; }
-  .pw-eye:hover { background: none; box-shadow: none; color: #fff; }
+  .pw-eye:hover { background: none; color: #fff; }
   .menu-btn { font-size: 20px; padding: 6px 12px; }
 
   .controls {
@@ -600,7 +674,7 @@ HTML_UI = """<!DOCTYPE html>
     border: 1px solid var(--border); border-radius: 14px; padding: 12px;
     display: flex; flex-direction: column; gap: 8px; transition: 0.25s;
   }
-  .file-card:hover { border-color: var(--cyan); transform: translateY(-3px); box-shadow: 0 0 20px rgba(0,240,255,0.18); }
+  .file-card:hover { border-color: var(--cyan); transform: translateY(-3px); }
   .thumb-box {
     width: 100%; height: 148px; background: #020617; border-radius: 10px; overflow: hidden;
     display: flex; align-items: center; justify-content: center; font-size: 40px; cursor: pointer;
@@ -611,23 +685,20 @@ HTML_UI = """<!DOCTYPE html>
   .muted { color: var(--muted); font-size: 13px; }
   .badge { display: inline-block; background: rgba(139,92,246,0.2); border: 1px solid rgba(139,92,246,0.4); color: #c4b5fd; padding: 1px 8px; border-radius: 99px; font-size: 11px; margin-right: 4px; }
 
-  /* Slide-out Drawer (☰ Menu) */
   .drawer-backdrop { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.65); z-index: 900; }
   .drawer-backdrop.open { display: block; }
   .drawer {
-    position: fixed; top: 0; right: -420px; width: 100%; max-width: 400px; height: 100vh;
+    position: fixed; top: 0; right: -430px; width: 100%; max-width: 410px; height: 100vh;
     background: rgba(9, 14, 28, 0.96); backdrop-filter: blur(18px);
-    border-left: 1px solid var(--cyan); box-shadow: -8px 0 30px rgba(0,240,255,0.15);
-    z-index: 950; padding: 20px; overflow-y: auto; transition: right 0.28s ease;
+    border-left: 1px solid var(--cyan); z-index: 950; padding: 20px; overflow-y: auto; transition: right 0.28s ease;
   }
   .drawer.open { right: 0; }
-  .drawer h3 { font-family: 'Orbitron', sans-serif; color: var(--cyan); margin: 0 0 12px; font-size: 15px; letter-spacing: 1px; }
-  .drawer-sec { background: rgba(15,23,42,0.7); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 16px; }
+  .drawer h3 { font-family: 'Orbitron', sans-serif; color: var(--cyan); margin: 0 0 12px; font-size: 14px; letter-spacing: 1px; }
+  .drawer-sec { background: rgba(15,23,42,0.7); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 14px; }
   .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .stat-box { background: #020617; border: 1px solid rgba(0,240,255,0.18); border-radius: 8px; padding: 10px; text-align: center; }
   .stat-val { font-family: 'Orbitron', sans-serif; font-size: 17px; color: var(--cyan); }
 
-  /* 3 Progress Bars */
   .p-wrap { margin-top: 10px; display: none; }
   .p-wrap.active { display: block; }
   .p-label { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin: 6px 0 2px; }
@@ -637,10 +708,9 @@ HTML_UI = """<!DOCTYPE html>
   .pf2 { background: linear-gradient(90deg, #8b5cf6, #ec4899); }
   .pf3 { background: linear-gradient(90deg, #10b981, #00f0ff); }
 
-  /* Modals */
   .modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.88); z-index: 1000; align-items: center; justify-content: center; padding: 18px; }
   .modal.open { display: flex; }
-  .modal-box { background: rgba(15,23,42,0.95); border: 1px solid var(--cyan); border-radius: 14px; width: 100%; max-width: 960px; max-height: 90vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 0 35px rgba(0,240,255,0.2); }
+  .modal-box { background: rgba(15,23,42,0.95); border: 1px solid var(--cyan); border-radius: 14px; width: 100%; max-width: 960px; max-height: 90vh; display: flex; flex-direction: column; overflow: hidden; }
   .modal-sm { max-width: 460px; }
   .modal-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--border); gap: 10px; }
   .modal-title { font-family: 'Orbitron', sans-serif; color: var(--cyan); font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -659,14 +729,14 @@ HTML_UI = """<!DOCTYPE html>
         <input type="password" id="secret" placeholder="Enter API_SECRET">
         <button class="pw-eye" onclick="togglePw()" title="Show/Hide Password">👁</button>
       </div>
-      <button onclick="loadFiles()">🔄 SYNC</button>
+      <button onclick="loadFiles(false)">🔄 SYNC</button>
       <button class="menu-btn" onclick="toggleDrawer(true)" title="Menu & Upload">☰</button>
     </div>
   </div>
 
   <div class="controls">
     <input type="text" id="searchBox" placeholder="🔍 Search files..." oninput="renderGrid()" style="flex:1; min-width:180px;">
-    <select id="typeFilter" onchange="loadFiles()">
+    <select id="typeFilter" onchange="loadFiles(false)">
       <option value="all">All Media</option>
       <option value="video">Videos</option>
       <option value="audio">Audio</option>
@@ -674,7 +744,7 @@ HTML_UI = """<!DOCTYPE html>
       <option value="file">Docs / Apps / Text</option>
       <option value="note">📝 Notes / Texts</option>
     </select>
-    <select id="catFilter" onchange="loadFiles()">
+    <select id="catFilter" onchange="loadFiles(false)">
       <option value="all">All Categories</option>
       <option value="Uncategorized">Uncategorized</option>
     </select>
@@ -691,7 +761,6 @@ HTML_UI = """<!DOCTYPE html>
   <div id="grid" class="grid"></div>
 </div>
 
-<!-- Hidden input for changing custom thumbnail of existing file -->
 <input type="file" id="changeThumbInput" accept="image/*" style="display:none;" onchange="submitChangedThumb()">
 
 <!-- Slide-out Drawer (☰ Menu) -->
@@ -703,16 +772,16 @@ HTML_UI = """<!DOCTYPE html>
   </div>
 
   <div class="drawer-sec">
-    <h3>📤 UPLOAD TO TELEGRAM</h3>
-    <input type="file" id="fileInput" onchange="onFileSelected()" style="width:100%; margin-bottom:8px;">
-    <div id="selectedSize" class="muted" style="color:#00f0ff; font-weight:700; margin-bottom:8px;"></div>
-    <input type="text" id="renameInput" placeholder="Rename file (optional)" style="width:100%; margin-bottom:8px;">
-    <input type="text" id="catInput" placeholder="Tags (e.g. movie, apk, work)" style="width:100%; margin-bottom:8px;">
-    <label class="muted" style="display:block; margin-bottom:4px;">Custom Thumbnail (optional — videos auto-grab 1-5s frame!)</label>
-    <input type="file" id="thumbInput" accept="image/*" style="width:100%; margin-bottom:10px;">
-    <div id="autoThumbPreview" style="margin-bottom:10px;"></div>
+    <h3>📤 MULTI-FILE UPLOAD</h3>
+    <input type="file" id="fileInput" multiple onchange="onFilesSelected()" style="width:100%; margin-bottom:8px;">
+    <div id="selectedSize" class="muted" style="color:var(--cyan); font-weight:700; margin-bottom:8px;"></div>
+    <input type="text" id="renameInput" placeholder="Rename (only for single file)" style="width:100%; margin-bottom:8px;">
+    <input type="text" id="catInput" placeholder="Tags for all (e.g. movie, work)" style="width:100%; margin-bottom:8px;">
+    <label class="muted" style="display:block; margin-bottom:4px;">Custom Thumbnail (single video/file, optional):</label>
+    <input type="file" id="thumbInput" accept="image/*" style="width:100%; margin-bottom:8px;">
+    <div id="autoThumbPreview" style="margin-bottom:8px;"></div>
     <div class="bar">
-      <button id="uploadBtn" onclick="uploadFile()" style="flex:1;">⬆ START UPLOAD</button>
+      <button id="uploadBtn" onclick="startMultiUpload()" style="flex:1;">⬆ START UPLOAD</button>
       <button id="cancelBtn" class="btn-danger" style="display:none;" onclick="cancelUpload()">✖ CANCEL</button>
     </div>
     <div id="uploadMsg" class="muted" style="margin-top:8px;"></div>
@@ -720,27 +789,44 @@ HTML_UI = """<!DOCTYPE html>
     <div id="progressWrap" class="p-wrap">
       <div class="p-label"><span>1. Device → Render</span><span id="p1Txt">0%</span></div>
       <div class="p-track"><div id="p1Fill" class="p-fill pf1"></div></div>
-
       <div class="p-label"><span>2. Render → Telegram</span><span id="p2Txt">0%</span></div>
       <div class="p-track"><div id="p2Fill" class="p-fill pf2"></div></div>
-
       <div class="p-label"><span>3. Overall Progress</span><span id="p3Txt">0%</span></div>
       <div class="p-track"><div id="p3Fill" class="p-fill pf3"></div></div>
     </div>
   </div>
 
   <div class="drawer-sec">
-    <h3>📊 CHANNEL STATS</h3>
-    <div class="stat-grid">
+    <h3>📝 QUICK NOTE CREATOR</h3>
+    <textarea id="quickNoteText" rows="3" placeholder="Write a note or paste a link to save in Telegram..." style="width:100%; margin-bottom:8px;"></textarea>
+    <button onclick="saveQuickNote()" style="width:100%;">💾 SAVE NOTE</button>
+  </div>
+
+  <div class="drawer-sec">
+    <h3>📊 CHANNEL STATS & CACHE</h3>
+    <div class="stat-grid" style="margin-bottom:10px;">
       <div class="stat-box"><div id="stFiles" class="stat-val">0</div><div class="muted">Files</div></div>
       <div class="stat-box"><div id="stSize" class="stat-val">0 B</div><div class="muted">Total Size</div></div>
       <div class="stat-box"><div id="stVideo" class="stat-val">0</div><div class="muted">Videos</div></div>
       <div class="stat-box"><div id="stNotes" class="stat-val">0</div><div class="muted">Notes</div></div>
     </div>
+    <button onclick="loadFiles(true); toggleDrawer(false);" style="width:100%;">⚡ FORCE FRESH SYNC</button>
+  </div>
+
+  <div class="drawer-sec">
+    <h3>🎨 THEME</h3>
+    <div class="bar">
+      <button class="btn-sm" onclick="setTheme('')" style="flex:1;">Cyan</button>
+      <button class="btn-sm" onclick="setTheme('theme-purple')" style="flex:1;">Purple</button>
+      <button class="btn-sm" onclick="setTheme('theme-stealth')" style="flex:1;">Stealth</button>
+    </div>
   </div>
 
   <div class="drawer-sec">
     <h3>🔒 SECURITY</h3>
+    <label class="muted" style="display:flex;align-items:center;gap:8px;margin-bottom:10px;cursor:pointer;">
+      <input type="checkbox" id="rememberPw" onchange="onRememberChange()"> Remember Password on this browser
+    </label>
     <button class="btn-danger" style="width:100%;" onclick="lockCloud()">🔒 Clear Password & Lock Cloud</button>
   </div>
 </div>
@@ -759,6 +845,20 @@ HTML_UI = """<!DOCTYPE html>
   </div>
 </div>
 
+<!-- Edit Caption/Tags Modal -->
+<div id="editModal" class="modal" onclick="if(event.target===this) closeEdit()">
+  <div class="modal-box modal-sm">
+    <div class="modal-head">
+      <div class="modal-title">✏️ EDIT CAPTION / TAGS</div>
+      <button class="btn-sm" onclick="closeEdit()">✖</button>
+    </div>
+    <div class="modal-body">
+      <textarea id="editCaptionText" rows="4" style="width:100%; margin-bottom:10px;"></textarea>
+      <button onclick="saveEditCaption()" style="width:100%;">💾 SAVE CHANGES</button>
+    </div>
+  </div>
+</div>
+
 <!-- Share Link Modal -->
 <div id="shareModal" class="modal" onclick="if(event.target===this) closeShare()">
   <div class="modal-box modal-sm">
@@ -771,6 +871,7 @@ HTML_UI = """<!DOCTYPE html>
       <label class="muted">Link Time Limit:</label>
       <select id="shareExpiry" style="width:100%; margin:6px 0 10px;" onchange="toggleCustomMin()">
         <option value="0">No Limit (Forever)</option>
+        <option value="1">1 Minute (Test)</option>
         <option value="10">10 Minutes</option>
         <option value="60">1 Hour</option>
         <option value="1440">1 Day</option>
@@ -780,7 +881,7 @@ HTML_UI = """<!DOCTYPE html>
       <input type="number" id="shareCustomMin" placeholder="Enter minutes (e.g. 30)" style="width:100%; margin-bottom:10px; display:none;">
       <button onclick="generateShareLink()" style="width:100%;">⚡ GENERATE LINK</button>
       <div id="shareResultWrap" style="display:none; margin-top:12px;">
-        <input type="text" id="shareResultUrl" readonly style="width:100%; margin-bottom:8px; color:#00f0ff;">
+        <input type="text" id="shareResultUrl" readonly style="width:100%; margin-bottom:8px; color:var(--cyan);">
         <button onclick="copyShareUrl()" style="width:100%;">📋 COPY LINK</button>
       </div>
     </div>
@@ -791,11 +892,18 @@ HTML_UI = """<!DOCTYPE html>
 let allFiles = [];
 let currentXhr = null;
 let pollTimer = null;
+let uploadCancelled = false;
 let autoThumbBlob = null;
 let shareTargetId = null;
 let thumbTargetId = null;
+let editTargetId = null;
 
 const getSecret = () => document.getElementById('secret').value.trim();
+
+function setTheme(cls) {
+  document.body.className = cls;
+  localStorage.setItem('tg_cloud_theme', cls);
+}
 
 function togglePw() {
   const el = document.getElementById('secret');
@@ -807,8 +915,18 @@ function toggleDrawer(open) {
   document.getElementById('drawerBackdrop').classList.toggle('open', open);
 }
 
+function onRememberChange() {
+  if (!document.getElementById('rememberPw').checked) {
+    localStorage.removeItem('tg_cloud_secret');
+  } else {
+    const s = getSecret();
+    if (s) localStorage.setItem('tg_cloud_secret', s);
+  }
+}
+
 function lockCloud() {
   localStorage.removeItem('tg_cloud_secret');
+  document.getElementById('rememberPw').checked = false;
   document.getElementById('secret').value = '';
   allFiles = [];
   document.getElementById('grid').innerHTML = '';
@@ -823,24 +941,23 @@ function formatBytes(b) {
   return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
 }
 
-// Auto-extract a frame between 1s and 5s when a video is selected
-function onFileSelected() {
-  const file = document.getElementById('fileInput').files[0];
+function onFilesSelected() {
+  const files = Array.from(document.getElementById('fileInput').files);
   autoThumbBlob = null;
   document.getElementById('autoThumbPreview').innerHTML = '';
-  if (!file) {
+  if (!files.length) {
     document.getElementById('selectedSize').innerText = '';
     return;
   }
-  document.getElementById('selectedSize').innerText = `📦 SIZE: ${formatBytes(file.size)}`;
-  document.getElementById('renameInput').value = file.name;
+  const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
+  document.getElementById('selectedSize').innerText = `📦 ${files.length} file(s) • TOTAL: ${formatBytes(totalBytes)}`;
+  document.getElementById('renameInput').value = files.length === 1 ? files[0].name : '';
+  document.getElementById('renameInput').disabled = files.length > 1;
 
-  if (file.type.startsWith('video/')) {
+  if (files.length === 1 && files[0].type.startsWith('video/')) {
     const vid = document.createElement('video');
-    vid.preload = 'metadata';
-    vid.muted = true;
-    vid.playsInline = true;
-    const objUrl = URL.createObjectURL(file);
+    vid.preload = 'metadata'; vid.muted = true; vid.playsInline = true;
+    const objUrl = URL.createObjectURL(files[0]);
     vid.src = objUrl;
     vid.onloadedmetadata = () => {
       const targetTime = Math.min(Math.max(vid.duration * 0.15, 1.5), Math.min(4.5, vid.duration));
@@ -850,13 +967,11 @@ function onFileSelected() {
       const canvas = document.createElement('canvas');
       canvas.width = 480;
       canvas.height = Math.round((vid.videoHeight / (vid.videoWidth || 1)) * 480) || 270;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+      canvas.getContext('2d').drawImage(vid, 0, 0, canvas.width, canvas.height);
       canvas.toBlob((blob) => {
         autoThumbBlob = blob;
         if (blob) {
-          const prevUrl = URL.createObjectURL(blob);
-          document.getElementById('autoThumbPreview').innerHTML = `<div class="muted" style="margin-bottom:4px;">Auto-captured thumbnail (1–5s):</div><img src="${prevUrl}" style="width:100%;max-height:110px;object-fit:cover;border-radius:8px;border:1px solid rgba(0,240,255,0.3);">`;
+          document.getElementById('autoThumbPreview').innerHTML = `<img src="${URL.createObjectURL(blob)}" style="width:100%;max-height:100px;object-fit:cover;border-radius:8px;border:1px solid var(--border);">`;
         }
         URL.revokeObjectURL(objUrl);
       }, 'image/jpeg', 0.85);
@@ -874,16 +989,18 @@ function iconFor(type) {
   return '📁';
 }
 
-async function loadFiles() {
+async function loadFiles(force = false) {
   const s = getSecret();
   if (!s) { document.getElementById('status').innerText = '⚠ Enter API_SECRET first'; return; }
   const t = document.getElementById('typeFilter').value;
   const c = document.getElementById('catFilter').value;
-  document.getElementById('status').innerText = '⏳ Syncing...';
+  document.getElementById('status').innerText = force ? '⏳ Force scanning...' : '⏳ Syncing...';
 
-  const res = await fetch(`/api/files?media_type=${t}&category=${c}`, { headers: { 'X-API-Secret': s } });
+  const res = await fetch(`/api/files?media_type=${t}&category=${c}&force=${force ? 1 : 0}`, { headers: { 'X-API-Secret': s } });
   if (!res.ok) { document.getElementById('status').innerText = '❌ Invalid API_SECRET or Error'; return; }
-  localStorage.setItem('tg_cloud_secret', s);
+  if (document.getElementById('rememberPw').checked) {
+    localStorage.setItem('tg_cloud_secret', s);
+  }
   const data = await res.json();
   allFiles = data.files || [];
 
@@ -932,16 +1049,17 @@ function renderGrid() {
           ? `<img src="/api/thumb/${thumbId}?secret=${encodeURIComponent(s)}" loading="lazy" onerror="this.style.display='none'; this.parentElement.innerHTML='${ico}';">`
           : ico);
     const badges = f.categories.length ? f.categories.map(x => `<span class="badge">#${x}</span>`).join('') : '<span class="badge">Uncategorized</span>';
-    const viewLabel = (f.media_type==='video'||f.media_type==='audio') ? '▶ Play' : ((f.media_type==='text'||isNote) ? '📖 Read' : '👁 View');
+    const viewLabel = (f.media_type==='video'||f.media_type==='audio') ? '▶' : ((f.media_type==='text'||isNote) ? '📖' : '👁');
 
     return `<div class="file-card">
       <div class="thumb-box" ${viewAction}>${thumbHtml}</div>
       <div class="fname" title="${safeName}">${f.name}</div>
       <div class="muted">${f.size_str} • ${f.extension} • ${f.date}</div>
       <div>${badges}</div>
-      <div class="bar" style="margin-top:4px; gap:6px;">
-        ${!isNote ? `<a href="/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}" style="text-decoration:none;"><button class="btn-sm">⬇</button></a>` : ''}
-        ${canView ? `<button class="btn-sm" ${viewAction}>${viewLabel}</button>` : ''}
+      <div class="bar" style="margin-top:4px; gap:5px;">
+        ${!isNote ? `<a href="/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}" style="text-decoration:none;"><button class="btn-sm" title="Download">⬇</button></a>` : ''}
+        ${canView ? `<button class="btn-sm" ${viewAction} title="View/Play">${viewLabel}</button>` : ''}
+        <button class="btn-sm" onclick="openEdit(${f.msg_id})" title="Edit Caption/Tags">✏️</button>
         ${!isNote ? `<button class="btn-sm" onclick="openShare(${f.msg_id}, '${safeName}')" title="Share Link">🔗</button>` : ''}
         ${!isNote ? `<button class="btn-sm" onclick="triggerChangeThumb(${f.msg_id})" title="Change Thumbnail">🖼</button>` : ''}
         <button class="btn-sm btn-danger" onclick="delFile(${f.msg_id})" title="Delete">🗑</button>
@@ -950,40 +1068,65 @@ function renderGrid() {
   }).join('');
 }
 
+async function saveQuickNote() {
+  const txt = document.getElementById('quickNoteText').value.trim();
+  if (!txt) return alert('Write something first');
+  const res = await fetch('/api/note', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-API-Secret': getSecret() },
+    body: JSON.stringify({ text: txt })
+  });
+  if (res.ok) {
+    document.getElementById('quickNoteText').value = '';
+    alert('✅ Note saved to Telegram!');
+    loadFiles(true);
+  }
+}
+
+function openEdit(msgId) {
+  editTargetId = msgId;
+  const item = allFiles.find(x => x.msg_id === msgId);
+  document.getElementById('editCaptionText').value = item ? (item.caption || '') : '';
+  document.getElementById('editModal').classList.add('open');
+}
+function closeEdit() { document.getElementById('editModal').classList.remove('open'); }
+async function saveEditCaption() {
+  const cap = document.getElementById('editCaptionText').value;
+  const res = await fetch(`/api/files/${editTargetId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', 'X-API-Secret': getSecret() },
+    body: JSON.stringify({ caption: cap })
+  });
+  if (res.ok) { closeEdit(); loadFiles(true); }
+}
+
 async function openViewer(id, name, type) {
   const s = getSecret();
   const body = document.getElementById('viewerBody');
   document.getElementById('viewerTitle').innerText = name;
   document.getElementById('viewerModal').classList.add('open');
-
   if (type === 'note') {
     document.getElementById('viewerDl').style.display = 'none';
     const item = allFiles.find(x => x.msg_id === id);
     const pre = document.createElement('pre');
     pre.textContent = item ? item.caption : '';
-    body.innerHTML = '';
-    body.appendChild(pre);
+    body.innerHTML = ''; body.appendChild(pre);
     return;
   }
-
   document.getElementById('viewerDl').style.display = 'inline-block';
   const url = `/api/stream/${id}?download=0&secret=${encodeURIComponent(s)}`;
   document.getElementById('viewerDl').href = `/api/stream/${id}?download=1&secret=${encodeURIComponent(s)}`;
-
   if (type === 'video') body.innerHTML = `<video src="${url}" controls autoplay></video>`;
   else if (type === 'audio') body.innerHTML = `<audio src="${url}" controls autoplay style="width:100%;"></audio>`;
   else if (type === 'photo') body.innerHTML = `<img src="${url}" alt="${name}">`;
   else if (type === 'pdf') body.innerHTML = `<iframe src="${url}"></iframe>`;
   else if (type === 'text') {
     body.innerHTML = `<div class="muted">⏳ Loading...</div>`;
-    const txt = await (await fetch(url)).text();
     const pre = document.createElement('pre');
-    pre.textContent = txt;
-    body.innerHTML = '';
-    body.appendChild(pre);
+    pre.textContent = await (await fetch(url)).text();
+    body.innerHTML = ''; body.appendChild(pre);
   }
 }
-
 function closeViewer() {
   document.getElementById('viewerModal').classList.remove('open');
   document.getElementById('viewerBody').innerHTML = '';
@@ -994,20 +1137,14 @@ function triggerChangeThumb(msgId) {
   document.getElementById('changeThumbInput').value = '';
   document.getElementById('changeThumbInput').click();
 }
-
 async function submitChangedThumb() {
   const f = document.getElementById('changeThumbInput').files[0];
   if (!f || !thumbTargetId) return;
-  const fd = new FormData();
-  fd.append('thumb', f);
+  const fd = new FormData(); fd.append('thumb', f);
   document.getElementById('status').innerText = '⏳ Updating thumbnail...';
   const res = await fetch(`/api/thumb/${thumbTargetId}`, { method: 'POST', headers: { 'X-API-Secret': getSecret() }, body: fd });
-  if (res.ok) {
-    document.getElementById('status').innerText = '✅ Thumbnail updated!';
-    loadFiles();
-  } else {
-    document.getElementById('status').innerText = '❌ Thumbnail update failed';
-  }
+  document.getElementById('status').innerText = res.ok ? '✅ Thumbnail updated!' : '❌ Failed';
+  if (res.ok) loadFiles(true);
 }
 
 function openShare(id, name) {
@@ -1016,30 +1153,21 @@ function openShare(id, name) {
   document.getElementById('shareResultWrap').style.display = 'none';
   document.getElementById('shareModal').classList.add('open');
 }
-
-function closeShare() {
-  document.getElementById('shareModal').classList.remove('open');
-}
-
+function closeShare() { document.getElementById('shareModal').classList.remove('open'); }
 function toggleCustomMin() {
-  const v = document.getElementById('shareExpiry').value;
-  document.getElementById('shareCustomMin').style.display = v === 'custom' ? 'block' : 'none';
+  document.getElementById('shareCustomMin').style.display = document.getElementById('shareExpiry').value === 'custom' ? 'block' : 'none';
 }
-
 async function generateShareLink() {
   const sel = document.getElementById('shareExpiry').value;
   const minutes = sel === 'custom' ? (parseInt(document.getElementById('shareCustomMin').value) || 0) : parseInt(sel);
   const res = await fetch(`/api/share/create?msg_id=${shareTargetId}&minutes=${minutes}`, { headers: { 'X-API-Secret': getSecret() } });
-  if (!res.ok) return alert('Failed to create share link');
-  const data = await res.json();
-  document.getElementById('shareResultUrl').value = data.url;
+  if (!res.ok) return alert('Failed');
+  document.getElementById('shareResultUrl').value = (await res.json()).url;
   document.getElementById('shareResultWrap').style.display = 'block';
 }
-
 function copyShareUrl() {
   const inp = document.getElementById('shareResultUrl');
-  inp.select();
-  navigator.clipboard.writeText(inp.value);
+  inp.select(); navigator.clipboard.writeText(inp.value);
   alert('✅ Secure Share Link Copied!');
 }
 
@@ -1053,105 +1181,113 @@ function setBars(p1, p2) {
   document.getElementById('p3Txt').innerText = overall + '%';
 }
 
-function uploadFile() {
-  const file = document.getElementById('fileInput').files[0];
-  if (!file) return alert('Select a file first');
-  const s = getSecret();
-  if (!s) return alert('Enter API_SECRET first');
+function uploadSinglePromise(file, idx, totalFiles, customThumb) {
+  return new Promise((resolve, reject) => {
+    const s = getSecret();
+    const uploadId = 'up_' + Date.now() + '_' + Math.random().toString(36).slice(2,7);
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('categories', document.getElementById('catInput').value);
+    if (totalFiles === 1) {
+      fd.append('custom_name', document.getElementById('renameInput').value);
+      if (customThumb) fd.append('thumb', customThumb);
+      else if (autoThumbBlob) fd.append('thumb', autoThumbBlob, 'auto_thumb.jpg');
+    }
+    fd.append('upload_id', uploadId);
 
-  const uploadId = 'up_' + Date.now() + '_' + Math.random().toString(36).slice(2,8);
-  const fd = new FormData();
-  fd.append('file', file);
-  fd.append('categories', document.getElementById('catInput').value);
-  fd.append('custom_name', document.getElementById('renameInput').value);
-  fd.append('upload_id', uploadId);
+    document.getElementById('uploadMsg').innerText = `⏳ [${idx + 1}/${totalFiles}] ${file.name} (Device → Render)...`;
+    setBars(0, 0);
+
+    currentXhr = new XMLHttpRequest();
+    currentXhr.open('POST', '/api/upload', true);
+    currentXhr.setRequestHeader('X-API-Secret', s);
+
+    currentXhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        const p1 = Math.round((e.loaded / e.total) * 100);
+        setBars(p1, 0);
+        if (p1 === 100) {
+          document.getElementById('uploadMsg').innerText = `⏳ [${idx + 1}/${totalFiles}] ${file.name} (Render → Telegram)...`;
+          pollTimer = setInterval(async () => {
+            try {
+              const r = await fetch(`/api/upload-progress/${uploadId}`, { headers: { 'X-API-Secret': s } });
+              const d = await r.json();
+              setBars(100, d.pct || 0);
+            } catch (_) {}
+          }, 1200);
+        }
+      }
+    };
+
+    currentXhr.onload = () => {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (currentXhr.status >= 200 && currentXhr.status < 300) {
+        setBars(100, 100);
+        resolve();
+      } else {
+        reject(new Error('HTTP ' + currentXhr.status));
+      }
+    };
+    currentXhr.onerror = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } reject(new Error('Network error')); };
+    currentXhr.onabort = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } reject(new Error('Cancelled')); };
+    currentXhr.send(fd);
+  });
+}
+
+async function startMultiUpload() {
+  const files = Array.from(document.getElementById('fileInput').files);
+  if (!files.length) return alert('Select at least one file');
+  if (!getSecret()) return alert('Enter API_SECRET first');
 
   const customThumb = document.getElementById('thumbInput').files[0];
-  if (customThumb) fd.append('thumb', customThumb);
-  else if (autoThumbBlob) fd.append('thumb', autoThumbBlob, 'auto_thumb.jpg');
+  uploadCancelled = false;
+  document.getElementById('uploadBtn').disabled = true;
+  document.getElementById('cancelBtn').style.display = 'inline-block';
+  document.getElementById('progressWrap').classList.add('active');
 
-  const uploadBtn = document.getElementById('uploadBtn');
-  const cancelBtn = document.getElementById('cancelBtn');
-  const uploadMsg = document.getElementById('uploadMsg');
-  const wrap = document.getElementById('progressWrap');
-
-  uploadBtn.disabled = true;
-  cancelBtn.style.display = 'inline-block';
-  wrap.classList.add('active');
-  setBars(0, 0);
-  uploadMsg.innerText = '⏳ Uploading Device → Render...';
-
-  let p1 = 0;
-  currentXhr = new XMLHttpRequest();
-  currentXhr.open('POST', '/api/upload', true);
-  currentXhr.setRequestHeader('X-API-Secret', s);
-
-  currentXhr.upload.onprogress = (e) => {
-    if (e.lengthComputable) {
-      p1 = Math.round((e.loaded / e.total) * 100);
-      setBars(p1, 0);
-      if (p1 === 100) {
-        uploadMsg.innerText = '⏳ Uploading Render → Telegram...';
-        pollTimer = setInterval(async () => {
-          try {
-            const r = await fetch(`/api/upload-progress/${uploadId}`, { headers: { 'X-API-Secret': s } });
-            const d = await r.json();
-            setBars(100, d.pct || 0);
-          } catch (_) {}
-        }, 1200);
+  let doneCount = 0;
+  for (let i = 0; i < files.length; i++) {
+    if (uploadCancelled) break;
+    try {
+      await uploadSinglePromise(files[i], i, files.length, customThumb);
+      doneCount++;
+    } catch (err) {
+      if (uploadCancelled || err.message === 'Cancelled') {
+        document.getElementById('uploadMsg').innerText = '⚠ Upload Cancelled';
+        break;
       }
+      document.getElementById('uploadMsg').innerText = `❌ Failed on ${files[i].name}: ${err.message}`;
     }
-  };
+  }
 
-  currentXhr.onload = () => {
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-    uploadBtn.disabled = false;
-    cancelBtn.style.display = 'none';
-    if (currentXhr.status >= 200 && currentXhr.status < 300) {
-      setBars(100, 100);
-      uploadMsg.innerText = '✅ Uploaded Successfully!';
-      loadFiles();
-    } else {
-      uploadMsg.innerText = '❌ Upload Failed';
-    }
-    currentXhr = null;
-  };
-
-  currentXhr.onerror = () => {
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-    uploadBtn.disabled = false;
-    cancelBtn.style.display = 'none';
-    uploadMsg.innerText = '❌ Network Error';
-    currentXhr = null;
-  };
-
-  currentXhr.onabort = () => {
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-    uploadBtn.disabled = false;
-    cancelBtn.style.display = 'none';
-    setBars(0, 0);
-    uploadMsg.innerText = '⚠ Upload Cancelled';
-    currentXhr = null;
-  };
-
-  currentXhr.send(fd);
+  document.getElementById('uploadBtn').disabled = false;
+  document.getElementById('cancelBtn').style.display = 'none';
+  currentXhr = null;
+  if (!uploadCancelled) {
+    document.getElementById('uploadMsg').innerText = `✅ Uploaded ${doneCount}/${files.length} file(s)!`;
+    loadFiles(true);
+  }
 }
 
 function cancelUpload() {
+  uploadCancelled = true;
   if (currentXhr) currentXhr.abort();
 }
 
 async function delFile(id) {
-  if (!confirm('Delete this item permanently from Telegram?')) return;
+  if (!confirm('Delete this item (and its thumbnail) permanently from Telegram?')) return;
   await fetch(`/api/files/${id}`, { method: 'DELETE', headers: { 'X-API-Secret': getSecret() } });
-  loadFiles();
+  loadFiles(true);
 }
 
 window.onload = () => {
+  const theme = localStorage.getItem('tg_cloud_theme');
+  if (theme) document.body.className = theme;
   const saved = localStorage.getItem('tg_cloud_secret');
   if (saved) {
+    document.getElementById('rememberPw').checked = true;
     document.getElementById('secret').value = saved;
-    loadFiles();
+    loadFiles(false);
   }
 };
 </script>
