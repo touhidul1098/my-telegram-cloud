@@ -561,7 +561,7 @@ async def _stream_msg(msg_id: int, request: Request, download: int):
     content_length = end - offset + 1
     async def stream_generator():
         bytes_sent = 0
-        async for chunk in tg_client.iter_download(msg.media, offset=offset, chunk_size=256 * 1024):
+        async for chunk in tg_client.iter_download(msg.media, offset=offset, chunk_size=512 * 1024):
             if not chunk: break
             remaining = content_length - bytes_sent
             if remaining <= 0: break
