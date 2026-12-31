@@ -73,7 +73,7 @@ TEXT_EXTS = {
 def invalidate_cache():
     channel_cache["ts"] = 0
 
-# Brute-force Protection: ৫ বার ভুল পাসওয়ার্ড দিলে ১৫ মিনিটের জন্য IP ব্লক
+# Brute-force Protection: ৫ বার ভুল পাসওয়ার্ড দিলে ১৫ মিনিটের জন্য IP ব্লক
 failed_attempts = {}  # ip -> {"count": int, "blocked_until": float}
 
 def verify_secret(secret: Optional[str], request: Optional[Request] = None):
@@ -151,7 +151,7 @@ def extract_categories(caption: str):
         c for c in re.findall(r"#(\w+)", caption)
         if not c.startswith(("THUMB_", "SHARE_LINK_", "PL_BANNER_", "NEXUS_SETTINGS", "CLOUD_INDEX"))
     ]
-    
+
 async def scan_channel(force: bool = False, limit: int = 500):
     now = time.time()
     if not force and channel_cache["ts"] > 0 and (now - channel_cache["ts"] < CACHE_TTL):
@@ -281,9 +281,10 @@ async def list_channel_files(
     media_type: Optional[str] = None,
     category: Optional[str] = None,
     force: int = Query(0),
+    request: Request = None,
     x_api_secret: Optional[str] = Header(None)
 ):
-    verify_secret(x_api_secret)
+    verify_secret(x_api_secret, request)
     if not CHANNEL_ID:
         raise HTTPException(status_code=500, detail="CHANNEL_ID is not set")
 
@@ -318,8 +319,8 @@ async def list_channel_files(
     }
 
 @app.post("/api/settings")
-async def update_settings(payload: dict = Body(...), x_api_secret: Optional[str] = Header(None)):
-    verify_secret(x_api_secret)
+async def update_settings(payload: dict = Body(...), request: Request = None, x_api_secret: Optional[str] = Header(None)):
+    verify_secret(x_api_secret, request)
     await scan_channel(force=False)
     new_settings = {
         "dl_video": bool(payload.get("dl_video", True)),
@@ -345,9 +346,10 @@ async def update_settings(payload: dict = Body(...), x_api_secret: Optional[str]
 async def upload_playlist_banner(
     playlist_name: str,
     banner: UploadFile = File(...),
+    request: Request = None,
     x_api_secret: Optional[str] = Header(None)
 ):
-    verify_secret(x_api_secret)
+    verify_secret(x_api_secret, request)
     safe_pl = re.sub(r"[^a-zA-Z0-9_]", "", playlist_name)
     if not safe_pl:
         raise HTTPException(status_code=400, detail="Invalid playlist name")
@@ -364,8 +366,8 @@ async def upload_playlist_banner(
             os.remove(temp_path)
 
 @app.post("/api/note")
-async def create_note(payload: dict = Body(...), x_api_secret: Optional[str] = Header(None)):
-    verify_secret(x_api_secret)
+async def create_note(payload: dict = Body(...), request: Request = None, x_api_secret: Optional[str] = Header(None)):
+    verify_secret(x_api_secret, request)
     text = (payload.get("text") or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="Note text is empty")
@@ -374,16 +376,16 @@ async def create_note(payload: dict = Body(...), x_api_secret: Optional[str] = H
     return {"status": "created", "msg_id": msg.id}
 
 @app.patch("/api/files/{msg_id}")
-async def edit_caption(msg_id: int, payload: dict = Body(...), x_api_secret: Optional[str] = Header(None)):
-    verify_secret(x_api_secret)
+async def edit_caption(msg_id: int, payload: dict = Body(...), request: Request = None, x_api_secret: Optional[str] = Header(None)):
+    verify_secret(x_api_secret, request)
     new_caption = (payload.get("caption") or "").strip()
     await tg_client.edit_message(CHANNEL_ID, msg_id, new_caption)
     invalidate_cache()
     return {"status": "updated", "msg_id": msg_id}
 
 @app.get("/api/thumb/{msg_id}")
-async def get_thumbnail(msg_id: int, secret: Optional[str] = Query(None)):
-    verify_secret(secret)
+async def get_thumbnail(msg_id: int, request: Request = None, secret: Optional[str] = Query(None)):
+    verify_secret(secret, request)
     msg = await tg_client.get_messages(CHANNEL_ID, ids=msg_id)
     if not msg or not msg.media:
         raise HTTPException(status_code=404, detail="No media")
@@ -395,8 +397,8 @@ async def get_thumbnail(msg_id: int, secret: Optional[str] = Query(None)):
     return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
 
 @app.post("/api/thumb/{target_msg_id}")
-async def upload_custom_thumbnail(target_msg_id: int, thumb: UploadFile = File(...), x_api_secret: Optional[str] = Header(None)):
-    verify_secret(x_api_secret)
+async def upload_custom_thumbnail(target_msg_id: int, thumb: UploadFile = File(...), request: Request = None, x_api_secret: Optional[str] = Header(None)):
+    verify_secret(x_api_secret, request)
     old_thumbs = channel_cache.get("custom_thumbs", {}).get(target_msg_id, [])
     if old_thumbs:
         try:
@@ -415,8 +417,8 @@ async def upload_custom_thumbnail(target_msg_id: int, thumb: UploadFile = File(.
             os.remove(temp_path)
 
 @app.get("/api/upload-progress/{upload_id}")
-async def get_upload_progress(upload_id: str, x_api_secret: Optional[str] = Header(None)):
-    verify_secret(x_api_secret)
+async def get_upload_progress(upload_id: str, request: Request = None, x_api_secret: Optional[str] = Header(None)):
+    verify_secret(x_api_secret, request)
     return upload_progress_map.get(upload_id, {"pct": 0, "current": 0, "total": 0, "status": "waiting"})
 
 @app.post("/api/upload")
@@ -426,9 +428,10 @@ async def upload_to_channel(
     custom_name: str = Form(""),
     upload_id: str = Form(""),
     thumb: Optional[UploadFile] = File(None),
+    request: Request = None,
     x_api_secret: Optional[str] = Header(None)
 ):
-    verify_secret(x_api_secret)
+    verify_secret(x_api_secret, request)
     final_name = (custom_name.strip() or file.filename or "uploaded_file")
     orig_ext = os.path.splitext(file.filename or "")[1]
     if orig_ext and not os.path.splitext(final_name)[1]:
@@ -473,8 +476,8 @@ async def upload_to_channel(
         if thumb_path and os.path.exists(thumb_path): os.remove(thumb_path)
 
 @app.delete("/api/files/{msg_id}")
-async def delete_from_channel(msg_id: int, x_api_secret: Optional[str] = Header(None)):
-    verify_secret(x_api_secret)
+async def delete_from_channel(msg_id: int, request: Request = None, x_api_secret: Optional[str] = Header(None)):
+    verify_secret(x_api_secret, request)
     to_delete = [msg_id]
     old_thumbs = channel_cache.get("custom_thumbs", {}).get(msg_id, [])
     if old_thumbs: to_delete.extend(old_thumbs)
@@ -492,7 +495,7 @@ async def create_share_link(
     request: Request = None,
     x_api_secret: Optional[str] = Header(None)
 ):
-    verify_secret(x_api_secret)
+    verify_secret(x_api_secret, request)
     lid = uuid.uuid4().hex[:10]
     exp = int(time.time()) + (minutes * 60) if minutes > 0 else 0
     sig = sign_share(lid, str(msg_id), exp)
@@ -516,7 +519,7 @@ async def create_playlist_share_link(
     request: Request = None,
     x_api_secret: Optional[str] = Header(None)
 ):
-    verify_secret(x_api_secret)
+    verify_secret(x_api_secret, request)
     lid = uuid.uuid4().hex[:10]
     exp = int(time.time()) + (minutes * 60) if minutes > 0 else 0
     sig = sign_share(lid, playlist, exp)
@@ -533,8 +536,8 @@ async def create_playlist_share_link(
     return record
 
 @app.delete("/api/share/revoke/{lid}")
-async def revoke_share_link(lid: str, x_api_secret: Optional[str] = Header(None)):
-    verify_secret(x_api_secret)
+async def revoke_share_link(lid: str, request: Request = None, x_api_secret: Optional[str] = Header(None)):
+    verify_secret(x_api_secret, request)
     await scan_channel(force=False)
     rec = channel_cache["share_links"].get(lid)
     if not rec:
@@ -617,7 +620,7 @@ async def _stream_msg(msg_id: int, request: Request, download: int):
 
 @app.get("/api/stream/{msg_id}")
 async def stream_file(msg_id: int, request: Request, download: int = Query(0), secret: Optional[str] = Query(None)):
-    verify_secret(secret)
+    verify_secret(secret, request)
     return await _stream_msg(msg_id, request, download)
 
 @app.get("/share/stream/{msg_id}")
@@ -663,7 +666,7 @@ async def shared_playlist_page(playlist: str, lid: str = Query(...), exp: int = 
     </head><body><div class="wrap"><h2>🎬 #{playlist} ({len(items)} Videos)</h2><video id="v" controls></video><div id="g" class="grid"></div></div>
     <script>const items={items_json};let cur=0;function play(i){{cur=i;document.getElementById('v').src=`/share-pl/stream/${{encodeURIComponent('{playlist}')}}/${{items[i].msg_id}}?lid={lid}&exp={exp}&sig={sig}&download=0`;document.getElementById('v').play().catch(()=>{{}});document.getElementById('g').innerHTML=items.map((x,k)=>`<div class="ep ${{k===i?'active':''}}" onclick="play(${{k}})">EP ${{k+1}}: ${{x.name}}</div>`).join('');}}if(items.length)play(0);document.getElementById('v').onended=()=>{{if(cur<items.length-1)play(cur+1);}};</script></body></html>"""
 
-# ------------------ Viewer Portal (/ & /view) ------------------
+# ------------------ Viewer Portal (/v-portal-84k2) ------------------
 VIEWER_UI = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -677,7 +680,7 @@ VIEWER_UI = """<!DOCTYPE html>
   body {
     margin:0; background:var(--bg); color:var(--text); font-family:'Rajdhani',sans-serif;
     background-image:radial-gradient(circle at 15% 10%, rgba(0,240,255,0.08), transparent 40%), linear-gradient(rgba(0,240,255,0.025) 1px, transparent 1px), linear-gradient(90deg, rgba(0,240,255,0.025) 1px, transparent 1px);
-    background-size:100% 100%, 38px 38px, 38px 38px; min-height:100vh; padding:18px 18px 96px;
+    background-size:100% 100%, 38px 38px, 38px 38px; min-height:100vh; padding:18px 18px 120px;
   }
   .container { max-width:1280px; margin:0 auto; }
   .topbar { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; background:var(--glass); backdrop-filter:blur(12px); border:1px solid var(--border); border-radius:14px; padding:12px 18px; margin-bottom:16px; }
@@ -694,8 +697,7 @@ VIEWER_UI = """<!DOCTYPE html>
   .tabs { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px; }
   .tabs button { padding:9px 18px; font-family:'Orbitron',sans-serif; font-size:12px; letter-spacing:1px; }
   .search-bar { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:16px; background:var(--glass); border:1px solid var(--border); border-radius:12px; padding:10px; align-items:center; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(240px, 1fr)); gap:14px; }
-  /* 6 Episodes per line on desktop */
+  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(230px, 1fr)); gap:14px; }
   .ep-grid { display:grid; grid-template-columns:repeat(6, 1fr); gap:10px; }
   @media (max-width: 1024px) { .ep-grid { grid-template-columns:repeat(4, 1fr); } }
   @media (max-width: 640px) { .ep-grid { grid-template-columns:repeat(2, 1fr); } }
@@ -710,12 +712,13 @@ VIEWER_UI = """<!DOCTYPE html>
   .title { font-weight:700; font-size:15px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:#f8fafc; }
   .ep-grid .title { font-size:12px; }
   .muted { color:var(--muted); font-size:12px; }
-  .sec-title { font-family:'Orbitron',sans-serif; font-size:12px; color:var(--cyan); letter-spacing:1.5px; margin:14px 0 8px; }
+  .badge { display:inline-block; background:rgba(139,92,246,0.2); border:1px solid rgba(139,92,246,0.4); color:#c4b5fd; padding:1px 7px; border-radius:99px; font-size:10px; margin-right:4px; margin-top:2px; }
+  .sec-title { font-family:'Orbitron',sans-serif; font-size:12px; color:var(--cyan); letter-spacing:1.5px; margin:14px 0 8px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
   .player-panel { display:none; background:var(--glass); border:1px solid var(--cyan); border-radius:16px; padding:16px; margin-bottom:20px; }
   .player-panel.open { display:block; }
   .player-panel.cinema { position:fixed; inset:14px; z-index:900; overflow-y:auto; margin:0; background:rgba(3,7,18,0.98); }
   .player-panel video { width:100%; max-height:66vh; background:#000; border-radius:10px; border:1px solid rgba(0,240,255,0.25); outline:none; }
-  .mini-player { display:none; position:fixed; left:0; right:0; bottom:0; z-index:850; background:rgba(9,14,28,0.95); backdrop-filter:blur(16px); border-top:1px solid var(--cyan); padding:10px 18px; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+  .mini-player { display:none; position:fixed; left:0; right:0; bottom:0; z-index:850; background:rgba(9,14,28,0.96); backdrop-filter:blur(16px); border-top:1px solid var(--cyan); padding:10px 18px; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
   .mini-player.open { display:flex; }
   .modal { display:none; position:fixed; inset:0; background:rgba(0,0,0,0.92); z-index:1000; align-items:center; justify-content:center; padding:18px; }
   .modal.open { display:flex; }
@@ -725,6 +728,20 @@ VIEWER_UI = """<!DOCTYPE html>
   .modal-body img { max-width:100%; max-height:74vh; border-radius:8px; transition:transform 0.15s; }
   .modal-body iframe { width:100%; height:75vh; border:none; border-radius:8px; background:#fff; }
   .modal-body pre { width:100%; max-height:72vh; overflow:auto; background:#020617; color:#a5f3fc; padding:14px; border-radius:8px; white-space:pre-wrap; text-align:left; font-family:Consolas,monospace; font-size:13px; margin:0; }
+
+  /* MX Player-style Floating Resume Play Button */
+  .fab-resume {
+    display:none; position:fixed; right:24px; bottom:28px; z-index:840;
+    width:58px; height:58px; border-radius:50%;
+    background:linear-gradient(135deg, #00f0ff, #8b5cf6);
+    border:2px solid #fff; color:#020617; font-size:24px;
+    align-items:center; justify-content:center;
+    box-shadow:0 0 22px rgba(0,240,255,0.65); cursor:pointer;
+    transition:transform 0.2s, bottom 0.2s;
+  }
+  .fab-resume.show { display:flex; }
+  .fab-resume.lifted { bottom:92px; }
+  .fab-resume:hover { transform:scale(1.1); }
 </style>
 </head>
 <body>
@@ -745,10 +762,19 @@ VIEWER_UI = """<!DOCTYPE html>
     <button id="tab-audio" onclick="switchTab('audio')">🎵 AUDIO</button>
     <button id="tab-photo" onclick="switchTab('photo')">🖼️ IMAGES</button>
     <button id="tab-file" onclick="switchTab('file')">📁 DOCS / APPS</button>
+    <button id="tab-fav" onclick="switchTab('fav')">⭐ FAVORITES</button>
   </div>
 
   <div class="search-bar">
-    <input type="text" id="searchBox" placeholder="🔍 Search in current tab..." oninput="renderTab()" style="flex:1; min-width:180px;">
+    <input type="text" id="searchBox" placeholder="🔍 Search across all albums/playlists in this tab..." oninput="renderTab()" style="flex:1; min-width:180px;">
+    <select id="sortSelect" onchange="renderTab()">
+      <option value="name_asc">Sort: Name (A–Z)</option>
+      <option value="name_desc">Sort: Name (Z–A)</option>
+      <option value="newest">Sort: Newest</option>
+      <option value="oldest">Sort: Oldest</option>
+      <option value="size_desc">Sort: Largest</option>
+      <option value="size_asc">Sort: Smallest</option>
+    </select>
     <span id="status" class="muted">Enter password manually & click LOAD</span>
   </div>
 
@@ -785,16 +811,22 @@ VIEWER_UI = """<!DOCTYPE html>
   <div id="contentArea"></div>
 </div>
 
+<!-- MX Player-style Floating Resume Play Button -->
+<button id="fabResume" class="fab-resume" onclick="resumeLastWatched()" title="Resume Last Played Video">▶</button>
+
 <div id="miniPlayer" class="mini-player">
-  <div style="min-width:160px; max-width:300px;">
+  <div style="min-width:140px; max-width:260px;">
     <div id="mpTitle" class="title" style="font-size:14px;">No track</div>
     <div id="mpMeta" class="muted" style="font-size:11px;"></div>
   </div>
-  <audio id="mpAudio" controls style="flex:1; min-width:200px; max-width:520px; height:36px;"></audio>
+  <audio id="mpAudio" controls style="flex:1; min-width:180px; max-width:480px; height:36px;"></audio>
   <div class="bar">
+    <button id="mpLoopBtn" class="btn-sm" onclick="toggleAudioLoop()" title="Loop">🔁</button>
+    <button id="mpShuffleBtn" class="btn-sm" onclick="toggleAudioShuffle()" title="Shuffle">🔀</button>
     <button class="btn-sm" onclick="audioStep(-1)">⏮</button>
     <button class="btn-sm" onclick="audioStep(1)">⏭</button>
     <a id="mpDownload" href="#" style="text-decoration:none;"><button class="btn-sm">⬇</button></a>
+    <button class="btn-sm" onclick="closeAudioPlayer()" title="Close Player" style="border-color:#ff2a6d;color:#ff2a6d;">✖</button>
   </div>
 </div>
 
@@ -829,26 +861,66 @@ let allFiles = [];
 let playlistBanners = {};
 let dlSettings = { dl_video: true, dl_audio: true, dl_photo: true, dl_file: true };
 let currentTab = 'video';
+let currentAlbum = null; // null = showing album grid, string = inside album
 let activePlaylist = [];
 let activeVideoIdx = -1;
 let activePlaylistName = '';
 let audioQueue = [];
 let activeAudioIdx = -1;
+let audioLoop = false;
+let audioShuffle = false;
 let imageList = [];
 let activeImgIdx = -1;
 let imgZoom = 1;
 
-// Always manual password in Viewer (NO localStorage fallback)
 const getSecret = () => document.getElementById('secret').value.trim();
 function togglePw() { const el = document.getElementById('secret'); el.type = el.type === 'password' ? 'text' : 'password'; }
 const getFavs = () => JSON.parse(localStorage.getItem('nexus_favs') || '[]');
 const saveFavs = (arr) => localStorage.setItem('nexus_favs', JSON.stringify(arr));
 const getProgressMap = () => JSON.parse(localStorage.getItem('nexus_progress') || '{}');
-const saveProgress = (id, sec) => { const m = getProgressMap(); m[id] = Math.floor(sec); localStorage.setItem('nexus_progress', JSON.stringify(m)); };
+const saveProgress = (id, sec, name, pl) => {
+  const m = getProgressMap();
+  m[id] = Math.floor(sec);
+  localStorage.setItem('nexus_progress', JSON.stringify(m));
+  localStorage.setItem('nexus_last_played', JSON.stringify({ msg_id: id, name: name || '', playlist: pl || 'Uncategorized', time: Math.floor(sec), ts: Date.now() }));
+  updateFabResume();
+};
+
+function updateFabResume() {
+  const fab = document.getElementById('fabResume');
+  const last = JSON.parse(localStorage.getItem('nexus_last_played') || 'null');
+  const exists = last && allFiles.some(f => f.msg_id === last.msg_id);
+  fab.classList.toggle('show', !!exists);
+  fab.classList.toggle('lifted', document.getElementById('miniPlayer').classList.contains('open'));
+  if (last && exists) fab.title = `Resume: ${last.name} (${formatSec(last.time)})`;
+}
+
+function formatSec(s) {
+  s = Math.floor(s || 0);
+  const m = Math.floor(s / 60), r = s % 60;
+  return `${m}:${r < 10 ? '0' : ''}${r}`;
+}
+
+function resumeLastWatched() {
+  const last = JSON.parse(localStorage.getItem('nexus_last_played') || 'null');
+  if (!last) return;
+  const f = allFiles.find(x => x.msg_id === last.msg_id);
+  if (!f) return alert('Last played video not found in library.');
+  currentTab = 'video';
+  ['video','audio','photo','file','fav'].forEach(t => document.getElementById('tab-'+t).classList.toggle('active', t === 'video'));
+  const vids = allFiles.filter(x => x.media_type === 'video');
+  const groups = groupByTag(vids);
+  const plKey = (f.categories && f.categories.length) ? f.categories[0] : 'Uncategorized';
+  activePlaylist = groups[plKey] || [f];
+  activePlaylistName = '#' + plKey;
+  const idx = activePlaylist.findIndex(x => x.msg_id === f.msg_id);
+  playVideoAt(idx >= 0 ? idx : 0);
+}
 
 function switchTab(tab) {
   currentTab = tab;
-  ['video','audio','photo','file'].forEach(t => document.getElementById('tab-'+t).classList.toggle('active', t === tab));
+  currentAlbum = null;
+  ['video','audio','photo','file','fav'].forEach(t => document.getElementById('tab-'+t).classList.toggle('active', t === tab));
   document.getElementById('searchBox').value = '';
   if (tab !== 'video') document.getElementById('videoPlayerPanel').classList.remove('open');
   renderTab();
@@ -859,102 +931,189 @@ async function loadAll(force = false) {
   if (!s) { document.getElementById('status').innerText = '⚠ Enter API_SECRET first'; return; }
   document.getElementById('status').innerText = '⏳ Loading library...';
   const res = await fetch(`/api/files?media_type=all&force=${force ? 1 : 0}`, { headers: { 'X-API-Secret': s } });
-  if (!res.ok) { document.getElementById('status').innerText = '❌ Invalid API_SECRET'; return; }
+  if (!res.ok) {
+    const err = await res.json().catch(()=>({detail:'Invalid API_SECRET'}));
+    document.getElementById('status').innerText = `❌ ${err.detail || 'Invalid API_SECRET'}`;
+    return;
+  }
   const data = await res.json();
   allFiles = data.files || [];
   playlistBanners = data.playlist_banners || {};
   dlSettings = data.settings || dlSettings;
   document.getElementById('status').innerText = `✅ ${allFiles.length} files loaded`;
   renderTab();
+  updateFabResume();
 }
 
-function groupByPlaylist(items) {
+function sortItems(items) {
+  const mode = document.getElementById('sortSelect').value;
+  const arr = [...items];
+  if (mode === 'name_asc') arr.sort((a,b) => a.name.localeCompare(b.name));
+  else if (mode === 'name_desc') arr.sort((a,b) => b.name.localeCompare(a.name));
+  else if (mode === 'newest') arr.sort((a,b) => b.msg_id - a.msg_id);
+  else if (mode === 'oldest') arr.sort((a,b) => a.msg_id - b.msg_id);
+  else if (mode === 'size_desc') arr.sort((a,b) => b.size_bytes - a.size_bytes);
+  else if (mode === 'size_asc') arr.sort((a,b) => a.size_bytes - b.size_bytes);
+  return arr;
+}
+
+function groupByTag(items) {
   const groups = {};
   items.forEach(f => {
     const tags = f.categories && f.categories.length ? f.categories : ['Uncategorized'];
     tags.forEach(t => { if (!groups[t]) groups[t] = []; groups[t].push(f); });
   });
-  Object.keys(groups).forEach(k => groups[k].sort((a,b) => a.name.localeCompare(b.name)));
+  Object.keys(groups).forEach(k => groups[k] = sortItems(groups[k]));
   return groups;
+}
+
+function renderTags(cats) {
+  return (cats || []).map(c => `<span class="badge">#${c}</span>`).join('');
+}
+
+function getTabItems(tab) {
+  if (tab === 'video') return allFiles.filter(f => f.media_type === 'video');
+  if (tab === 'audio') return allFiles.filter(f => f.media_type === 'audio');
+  if (tab === 'photo') return allFiles.filter(f => f.media_type === 'photo');
+  if (tab === 'file') return allFiles.filter(f => ['pdf','text','file'].includes(f.media_type));
+  if (tab === 'fav') {
+    const favs = getFavs();
+    return allFiles.filter(f => favs.includes(f.msg_id));
+  }
+  return [];
+}
+
+function renderFileCard(f, idx, s, type) {
+  const tagsHtml = renderTags(f.categories);
+  if (type === 'audio') {
+    return `<div class="card ${idx===activeAudioIdx?'playing':''}" onclick="playAudioAt(${idx})">
+      <div class="thumb">🎵<span class="pill">${f.extension.toUpperCase()}</span></div>
+      <div class="title" title="${f.name}">${f.name}</div>
+      <div>${tagsHtml}</div>
+      <div class="bar" style="justify-content:space-between;">
+        <span class="muted">${f.size_str}</span>
+        ${dlSettings.dl_audio ? `<a href="/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}" onclick="event.stopPropagation()" style="text-decoration:none;"><button class="btn-sm">⬇</button></a>` : ''}
+      </div>
+    </div>`;
+  }
+  if (type === 'photo') {
+    const tid = f.custom_thumb_id || f.msg_id;
+    return `<div class="card" onclick="openLightbox(${idx})">
+      <div class="thumb"><img src="/api/thumb/${tid}?secret=${encodeURIComponent(s)}" loading="lazy"></div>
+      <div class="title" title="${f.name}">${f.name}</div>
+      <div>${tagsHtml}</div>
+      <div class="bar" style="justify-content:space-between;">
+        <span class="muted">${f.size_str}</span>
+        ${dlSettings.dl_photo ? `<a href="/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}" onclick="event.stopPropagation()" style="text-decoration:none;"><button class="btn-sm">⬇</button></a>` : ''}
+      </div>
+    </div>`;
+  }
+  if (type === 'video') {
+    const tid = f.custom_thumb_id || f.msg_id;
+    const prog = getProgressMap()[f.msg_id];
+    return `<div class="card" onclick="playSingleVideo(${f.msg_id})">
+      <div class="thumb">${f.has_thumb ? `<img src="/api/thumb/${tid}?secret=${encodeURIComponent(s)}" loading="lazy">` : '🎬'}${prog ? `<span class="ep-num">▶ ${formatSec(prog)}</span>` : ''}<span class="pill">${f.extension.toUpperCase()}</span></div>
+      <div class="title" title="${f.name}">${f.name}</div>
+      <div>${tagsHtml}</div>
+      <div class="bar" style="justify-content:space-between;">
+        <span class="muted">${f.size_str}</span>
+        ${dlSettings.dl_video ? `<a href="/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}" onclick="event.stopPropagation()" style="text-decoration:none;"><button class="btn-sm">⬇</button></a>` : ''}
+      </div>
+    </div>`;
+  }
+  const ico = f.media_type==='pdf'?'📕':f.media_type==='text'?'📄':'📦';
+  const canRead = ['pdf','text'].includes(f.media_type);
+  return `<div class="card" ${canRead?`onclick="openDoc(${f.msg_id})"`:''}>
+    <div class="thumb">${ico}<span class="pill">${f.extension.toUpperCase()}</span></div>
+    <div class="title" title="${f.name}">${f.name}</div>
+    <div>${tagsHtml}</div>
+    <div class="bar" style="justify-content:space-between;">
+      <span class="muted">${f.size_str}</span>
+      <div class="bar">
+        ${canRead ? `<button class="btn-sm" onclick="event.stopPropagation(); openDoc(${f.msg_id})">📖 Read</button>` : ''}
+        ${dlSettings.dl_file ? `<a href="/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}" onclick="event.stopPropagation()" style="text-decoration:none;"><button class="btn-sm">⬇</button></a>` : ''}
+      </div>
+    </div>
+  </div>`;
 }
 
 function renderTab() {
   const s = getSecret();
   const q = document.getElementById('searchBox').value.trim().toLowerCase();
   const area = document.getElementById('contentArea');
+  const baseItems = getTabItems(currentTab);
 
-  if (currentTab === 'video') {
-    const vids = allFiles.filter(f => f.media_type === 'video' && (f.name.toLowerCase().includes(q) || (f.caption||'').toLowerCase().includes(q)));
-    const groups = groupByPlaylist(vids);
+  // Smart Global Search inside current tab (bypasses album view!)
+  if (q || currentTab === 'fav') {
+    const filtered = sortItems(baseItems.filter(f =>
+      !q || f.name.toLowerCase().includes(q) || (f.caption||'').toLowerCase().includes(q) || (f.categories||[]).some(c => c.toLowerCase().includes(q))
+    ));
+    if (currentTab === 'audio') audioQueue = filtered;
+    if (currentTab === 'photo') imageList = filtered;
+    const label = q ? `🔍 SEARCH RESULTS (${filtered.length})` : `⭐ FAVORITES (${filtered.length})`;
+    area.innerHTML = `<div class="sec-title"><span>${label}</span></div>` +
+      (filtered.length ? `<div class="grid">${filtered.map((f, i) => renderFileCard(f, i, s, f.media_type === 'video' ? 'video' : (f.media_type === 'audio' ? 'audio' : (f.media_type === 'photo' ? 'photo' : 'file')))).join('')}</div>`
+      : `<div class="muted">No items found.</div>`);
+    return;
+  }
+
+  // Album / Folder View for ALL tabs (video, audio, photo, file)
+  if (currentAlbum === null) {
+    const groups = groupByTag(baseItems);
     const keys = Object.keys(groups).sort();
-    area.innerHTML = `<div class="sec-title">🎬 VIDEO PLAYLISTS (${keys.length})</div><div class="grid">` + keys.map(k => {
-      const list = groups[k];
-      const bannerId = playlistBanners[k];
-      const cover = list.find(x => x.has_thumb) || list[0];
-      const tid = bannerId || (cover ? (cover.custom_thumb_id || cover.msg_id) : 0);
-      const showImg = bannerId || (cover && cover.has_thumb);
-      return `<div class="card" onclick="openPlaylist('${k.replace(/'/g,"\\'")}')">
-        <div class="thumb">${showImg ? `<img src="/api/thumb/${tid}?secret=${encodeURIComponent(s)}" loading="lazy">` : '🎬'}<span class="pill">${list.length} Videos</span></div>
-        <div class="title">#${k}</div>
-        <div class="muted">Click to watch playlist</div>
-      </div>`;
-    }).join('') + `</div>` || '<div class="muted">No videos found in this tab.</div>';
+    const icon = currentTab==='video'?'🎬':currentTab==='audio'?'🎵':currentTab==='photo'?'🖼️':'📁';
+    const tabTitle = currentTab==='video'?'VIDEO PLAYLISTS':currentTab==='audio'?'AUDIO ALBUMS':currentTab==='photo'?'IMAGE ALBUMS':'DOCS / APPS FOLDERS';
+    area.innerHTML = `<div class="sec-title"><span>${icon} ${tabTitle} (${keys.length})</span></div>` +
+      (keys.length ? `<div class="grid">` + keys.map(k => {
+        const list = groups[k];
+        const bannerId = playlistBanners[k];
+        const cover = list.find(x => x.has_thumb) || list[0];
+        const tid = bannerId || (cover ? (cover.custom_thumb_id || cover.msg_id) : 0);
+        const showImg = bannerId || (cover && cover.has_thumb);
+        return `<div class="card" onclick="openAlbum('${k.replace(/'/g,"\\'")}')">
+          <div class="thumb">${showImg ? `<img src="/api/thumb/${tid}?secret=${encodeURIComponent(s)}" loading="lazy">` : icon}<span class="pill">${list.length} items</span></div>
+          <div class="title">#${k}</div>
+          <div class="muted">Click to open album</div>
+        </div>`;
+      }).join('') + `</div>` : `<div class="muted">No files in this tab yet.</div>`);
+    return;
   }
-  else if (currentTab === 'audio') {
-    const tracks = allFiles.filter(f => f.media_type === 'audio' && f.name.toLowerCase().includes(q));
-    audioQueue = tracks;
-    area.innerHTML = `<div class="sec-title">🎵 AUDIO TRACKS (${tracks.length})</div><div class="grid">` + tracks.map((f, i) => `
-      <div class="card ${i===activeAudioIdx?'playing':''}" onclick="playAudioAt(${i})">
-        <div class="thumb">🎵<span class="pill">${f.extension}</span></div>
-        <div class="title">${f.name}</div>
-        <div class="bar" style="justify-content:space-between;">
-          <span class="muted">${f.size_str}</span>
-          ${dlSettings.dl_audio ? `<a href="/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}" onclick="event.stopPropagation()" style="text-decoration:none;"><button class="btn-sm">⬇</button></a>` : ''}
-        </div>
-      </div>`).join('') + `</div>`;
-  }
-  else if (currentTab === 'photo') {
-    const imgs = allFiles.filter(f => f.media_type === 'photo' && f.name.toLowerCase().includes(q));
-    imageList = imgs;
-    area.innerHTML = `<div class="sec-title">🖼️ IMAGES GALLERY (${imgs.length})</div><div class="grid">` + imgs.map((f, i) => {
-      const tid = f.custom_thumb_id || f.msg_id;
-      return `<div class="card" onclick="openLightbox(${i})">
-        <div class="thumb"><img src="/api/thumb/${tid}?secret=${encodeURIComponent(s)}" loading="lazy"></div>
-        <div class="title">${f.name}</div>
-        <div class="bar" style="justify-content:space-between;">
-          <span class="muted">${f.size_str}</span>
-          ${dlSettings.dl_photo ? `<a href="/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}" onclick="event.stopPropagation()" style="text-decoration:none;"><button class="btn-sm">⬇</button></a>` : ''}
-        </div>
-      </div>`;
-    }).join('') + `</div>`;
-  }
-  else if (currentTab === 'file') {
-    const docs = allFiles.filter(f => ['pdf','text','file'].includes(f.media_type) && f.name.toLowerCase().includes(q));
-    area.innerHTML = `<div class="sec-title">📁 DOCS / APPS (${docs.length})</div><div class="grid">` + docs.map(f => {
-      const ico = f.media_type==='pdf'?'📕':f.media_type==='text'?'📄':'📦';
-      const canRead = ['pdf','text'].includes(f.media_type);
-      return `<div class="card" ${canRead?`onclick="openDoc(${f.msg_id})"`:''}>
-        <div class="thumb">${ico}<span class="pill">${f.extension.toUpperCase()}</span></div>
-        <div class="title">${f.name}</div>
-        <div class="bar" style="justify-content:space-between;">
-          <span class="muted">${f.size_str}</span>
-          <div class="bar">
-            ${canRead ? `<button class="btn-sm" onclick="event.stopPropagation(); openDoc(${f.msg_id})">📖 Read</button>` : ''}
-            ${dlSettings.dl_file ? `<a href="/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}" onclick="event.stopPropagation()" style="text-decoration:none;"><button class="btn-sm">⬇</button></a>` : ''}
-          </div>
-        </div>
-      </div>`;
-    }).join('') + `</div>`;
-  }
+
+  // Inside selected Album
+  const groups = groupByTag(baseItems);
+  const items = groups[currentAlbum] || [];
+  if (currentTab === 'audio') audioQueue = items;
+  if (currentTab === 'photo') imageList = items;
+  area.innerHTML = `<div class="sec-title">
+    <span>📂 #${currentAlbum} (${items.length} items)</span>
+    <button class="btn-sm" onclick="currentAlbum=null;renderTab();">⬅ Back to Albums</button>
+  </div><div class="grid">` + items.map((f, i) => renderFileCard(f, i, s, currentTab)).join('') + `</div>`;
 }
 
-function openPlaylist(name) {
-  const vids = allFiles.filter(f => f.media_type === 'video');
-  const groups = groupByPlaylist(vids);
-  activePlaylist = groups[name] || [];
-  activePlaylistName = '#' + name;
-  if (!activePlaylist.length) return;
-  playVideoAt(0);
+function openAlbum(name) {
+  if (currentTab === 'video') {
+    const vids = allFiles.filter(f => f.media_type === 'video');
+    const groups = groupByTag(vids);
+    activePlaylist = groups[name] || [];
+    activePlaylistName = '#' + name;
+    if (!activePlaylist.length) return;
+    playVideoAt(0);
+    return;
+  }
+  currentAlbum = name;
+  renderTab();
+}
+
+function playSingleVideo(msgId) {
+  const f = allFiles.find(x => x.msg_id === msgId);
+  if (!f) return;
+  const vids = allFiles.filter(x => x.media_type === 'video');
+  const groups = groupByTag(vids);
+  const plKey = (f.categories && f.categories.length) ? f.categories[0] : 'Uncategorized';
+  activePlaylist = groups[plKey] || [f];
+  activePlaylistName = '#' + plKey;
+  const idx = activePlaylist.findIndex(x => x.msg_id === msgId);
+  playVideoAt(idx >= 0 ? idx : 0);
 }
 
 function playVideoAt(idx) {
@@ -974,14 +1133,14 @@ function playVideoAt(idx) {
   vid.playbackRate = parseFloat(document.getElementById('vpSpeed').value) || 1;
   const savedTime = getProgressMap()[f.msg_id];
   vid.onloadedmetadata = () => { if (savedTime && savedTime > 3 && savedTime < vid.duration - 10) vid.currentTime = savedTime; };
-  vid.ontimeupdate = () => { if (vid.currentTime > 3) saveProgress(f.msg_id, vid.currentTime); };
+  vid.ontimeupdate = () => { if (vid.currentTime > 3) saveProgress(f.msg_id, vid.currentTime, f.name, activePlaylistName); };
   vid.onended = () => { if (document.getElementById('autoNextChk').checked && activeVideoIdx < activePlaylist.length - 1) playStep(1); };
   vid.play().catch(()=>{});
   document.getElementById('vpEpisodes').innerHTML = activePlaylist.map((ep, i) => {
     const tid = ep.custom_thumb_id || ep.msg_id;
     return `<div class="card ${i===idx?'playing':''}" onclick="playVideoAt(${i})">
       <div class="thumb">${ep.has_thumb ? `<img src="/api/thumb/${tid}?secret=${encodeURIComponent(s)}" loading="lazy">` : '🎬'}<span class="ep-num">EP ${i+1}</span></div>
-      <div class="title">${ep.name}</div>
+      <div class="title" title="${ep.name}">${ep.name}</div>
       <div class="muted">${ep.size_str}</div>
     </div>`;
   }).join('');
@@ -1008,11 +1167,36 @@ function playAudioAt(idx) {
   mpDl.href = `/api/stream/${f.msg_id}?download=1&secret=${encodeURIComponent(s)}`;
   const aud = document.getElementById('mpAudio');
   aud.src = `/api/stream/${f.msg_id}?download=0&secret=${encodeURIComponent(s)}`;
-  aud.onended = () => { if (activeAudioIdx < audioQueue.length - 1) audioStep(1); };
+  aud.loop = audioLoop;
+  aud.onended = () => {
+    if (audioLoop) return;
+    if (audioShuffle && audioQueue.length > 1) {
+      let n = Math.floor(Math.random() * audioQueue.length);
+      playAudioAt(n);
+    } else if (activeAudioIdx < audioQueue.length - 1) audioStep(1);
+  };
   aud.play().catch(()=>{});
+  updateFabResume();
   if (currentTab === 'audio') renderTab();
 }
 function audioStep(delta) { const n = activeAudioIdx + delta; if (n >= 0 && n < audioQueue.length) playAudioAt(n); }
+function toggleAudioLoop() {
+  audioLoop = !audioLoop;
+  document.getElementById('mpAudio').loop = audioLoop;
+  document.getElementById('mpLoopBtn').classList.toggle('active', audioLoop);
+}
+function toggleAudioShuffle() {
+  audioShuffle = !audioShuffle;
+  document.getElementById('mpShuffleBtn').classList.toggle('active', audioShuffle);
+}
+function closeAudioPlayer() {
+  const aud = document.getElementById('mpAudio');
+  aud.pause(); aud.src = '';
+  document.getElementById('miniPlayer').classList.remove('open');
+  activeAudioIdx = -1;
+  updateFabResume();
+  if (currentTab === 'audio') renderTab();
+}
 
 function openLightbox(idx) {
   activeImgIdx = idx; imgZoom = 1; const s = getSecret(); const f = imageList[idx];
@@ -1061,7 +1245,7 @@ document.addEventListener('keydown', (e) => {
 </html>
 """
 
-# ------------------ Admin Panel UI (/admin) ------------------
+# ------------------ Admin Panel UI (/nx-ctrl-91x7) ------------------
 ADMIN_UI = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1076,9 +1260,12 @@ ADMIN_UI = """<!DOCTYPE html>
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--text); font-family:'Rajdhani',sans-serif; min-height:100vh; padding:18px; background-image:linear-gradient(rgba(0,240,255,0.03) 1px, transparent 1px), linear-gradient(90deg, rgba(0,240,255,0.03) 1px, transparent 1px); background-size:38px 38px; }
   .container { max-width:1240px; margin:0 auto; }
-  .topbar { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; background:var(--glass); backdrop-filter:blur(12px); border:1px solid var(--border); border-radius:14px; padding:14px 18px; margin-bottom:18px; }
+  .topbar { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; background:var(--glass); backdrop-filter:blur(12px); border:1px solid var(--border); border-radius:14px; padding:14px 18px; margin-bottom:14px; }
   .brand { font-family:'Orbitron',sans-serif; font-size:20px; letter-spacing:2px; color:var(--cyan); }
   .bar { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  .stats-bar { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:14px; }
+  .stat-pill { background:var(--glass); border:1px solid var(--border); border-radius:10px; padding:8px 14px; font-size:14px; }
+  .stat-pill b { color:var(--cyan); }
   input, select, button, textarea { background:rgba(2,6,23,0.8); border:1px solid var(--border); color:var(--text); padding:9px 12px; border-radius:8px; font-family:'Rajdhani',sans-serif; font-size:15px; outline:none; }
   button { background:linear-gradient(90deg, rgba(0,240,255,0.16), rgba(139,92,246,0.2)); border:1px solid var(--cyan); color:var(--cyan); font-weight:700; cursor:pointer; }
   button:hover { background:var(--cyan); color:#020617; }
@@ -1088,9 +1275,13 @@ ADMIN_UI = """<!DOCTYPE html>
   .pw-wrap { position:relative; display:flex; align-items:center; }
   .pw-wrap input { padding-right:36px; width:190px; }
   .pw-eye { position:absolute; right:8px; background:none; border:none; color:var(--cyan); padding:2px; cursor:pointer; }
-  .controls { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:18px; background:var(--glass); border:1px solid rgba(139,92,246,0.25); border-radius:12px; padding:12px; }
+  .controls { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:12px; background:var(--glass); border:1px solid rgba(139,92,246,0.25); border-radius:12px; padding:12px; }
+  .bulk-bar { display:none; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:14px; background:rgba(139,92,246,0.15); border:1px solid var(--purple); border-radius:12px; padding:10px 14px; }
+  .bulk-bar.open { display:flex; }
   .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(255px, 1fr)); gap:16px; }
-  .file-card { background:var(--glass); border:1px solid var(--border); border-radius:14px; padding:12px; display:flex; flex-direction:column; gap:8px; }
+  .file-card { background:var(--glass); border:1px solid var(--border); border-radius:14px; padding:12px; display:flex; flex-direction:column; gap:8px; position:relative; }
+  .file-card.selected { border-color:var(--purple); box-shadow:0 0 14px rgba(139,92,246,0.45); }
+  .chk-sel { position:absolute; top:16px; left:16px; width:18px; height:18px; cursor:pointer; z-index:2; accent-color:var(--cyan); }
   .thumb-box { width:100%; height:148px; background:#020617; border-radius:10px; overflow:hidden; display:flex; align-items:center; justify-content:center; font-size:40px; cursor:pointer; }
   .thumb-box img { width:100%; height:100%; object-fit:cover; }
   .fname { font-weight:700; font-size:16px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -1104,8 +1295,8 @@ ADMIN_UI = """<!DOCTYPE html>
   .drawer-sec { background:rgba(15,23,42,0.7); border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:14px; }
   .p-wrap { margin-top:10px; display:none; }
   .p-wrap.active { display:block; }
-  .p-track { width:100%; height:8px; background:#020617; border-radius:99px; overflow:hidden; border:1px solid rgba(0,240,255,0.2); }
-  .p-fill { height:100%; width:0%; background:linear-gradient(90deg, #00f0ff, #8b5cf6); }
+  .p-track { width:100%; height:10px; background:#020617; border-radius:99px; overflow:hidden; border:1px solid rgba(0,240,255,0.2); }
+  .p-fill { height:100%; width:0%; background:linear-gradient(90deg, #00f0ff, #8b5cf6); transition:width 0.2s; }
   .modal { display:none; position:fixed; inset:0; background:rgba(0,0,0,0.88); z-index:1000; align-items:center; justify-content:center; padding:18px; }
   .modal.open { display:flex; }
   .modal-box { background:rgba(15,23,42,0.95); border:1px solid var(--cyan); border-radius:14px; width:100%; max-width:960px; max-height:90vh; display:flex; flex-direction:column; overflow:hidden; }
@@ -1129,14 +1320,28 @@ ADMIN_UI = """<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- Storage Dashboard / Stats -->
+  <div id="statsBar" class="stats-bar"></div>
+
   <div class="controls">
     <input type="text" id="searchBox" placeholder="🔍 Search files..." oninput="renderGrid()" style="flex:1; min-width:180px;">
     <select id="typeFilter" onchange="loadFiles(false)">
       <option value="all">All Media</option><option value="video">Videos</option><option value="audio">Audio</option><option value="photo">Photos</option><option value="file">Docs/Apps</option><option value="note">Notes</option>
     </select>
     <select id="catFilter" onchange="loadFiles(false)"><option value="all">All Categories</option></select>
+    <button class="btn-sm" onclick="toggleSelectAll()">☑ Select All</button>
     <span id="status" class="muted"></span>
   </div>
+
+  <!-- Bulk Action Bar -->
+  <div id="bulkBar" class="bulk-bar">
+    <span id="bulkCount" style="font-weight:700;color:#fff;">0 selected</span>
+    <input type="text" id="bulkTagInput" placeholder="Add tag (e.g. Anime)" style="padding:6px 10px;">
+    <button class="btn-sm" onclick="bulkAddTag()">🏷 Add Tag</button>
+    <button class="btn-sm btn-danger" onclick="bulkDelete()">🗑 Delete Selected</button>
+    <button class="btn-sm" onclick="selectedIds.clear();renderGrid();">✖ Clear</button>
+  </div>
+
   <div id="grid" class="grid"></div>
 </div>
 
@@ -1156,9 +1361,12 @@ ADMIN_UI = """<!DOCTYPE html>
       <option value="">-- Select Existing Tag (Optional) --</option>
     </select>
     <input type="text" id="catInput" placeholder="Or type new tag(s), e.g. deathnote, movie" style="width:100%; margin-bottom:8px;">
-    <button id="uploadBtn" onclick="startMultiUpload()" style="width:100%;">⬆ START UPLOAD</button>
+    <div style="display:flex;gap:8px;">
+      <button id="uploadBtn" onclick="startMultiUpload()" style="flex:1;">⬆ START UPLOAD</button>
+      <button id="cancelUploadBtn" class="btn-danger" onclick="cancelUpload()" style="display:none;">✖ Cancel</button>
+    </div>
     <div id="uploadMsg" class="muted" style="margin-top:8px;"></div>
-    <div id="progressWrap" class="p-wrap"><div class="p-track"><div id="pFill" class="p-fill"></div></div></div>
+    <div id="progressWrap" class="p-wrap"><div class="p-track"><div id="pFill" class="p-fill"></div></div><div id="pPct" class="muted" style="margin-top:4px;text-align:right;">0%</div></div>
   </div>
 
   <div class="drawer-sec">
@@ -1223,6 +1431,10 @@ ADMIN_UI = """<!DOCTYPE html>
 
 <script>
 let allFiles = []; let editTargetId = null; let thumbTargetId = null; let shareTargetId = null; let shareTargetName = '';
+let selectedIds = new Set();
+let uploadController = null;
+let uploadCancelled = false;
+
 const getSecret = () => document.getElementById('secret').value.trim();
 function togglePw() { const el = document.getElementById('secret'); el.type = el.type === 'password' ? 'text' : 'password'; }
 function toggleDrawer(o) { document.getElementById('drawer').classList.toggle('open', o); document.getElementById('drawerBackdrop').classList.toggle('open', o); }
@@ -1231,9 +1443,22 @@ function lockCloud() { localStorage.removeItem('tg_cloud_secret'); document.getE
 async function loadFiles(force = false) {
   const s = getSecret(); if (!s) return;
   const res = await fetch(`/api/files?media_type=${document.getElementById('typeFilter').value}&category=${document.getElementById('catFilter').value}&force=${force?1:0}`, { headers: { 'X-API-Secret': s } });
-  if (!res.ok) { document.getElementById('status').innerText = '❌ Invalid API_SECRET'; return; }
+  if (!res.ok) {
+    const err = await res.json().catch(()=>({detail:'Invalid API_SECRET'}));
+    document.getElementById('status').innerText = `❌ ${err.detail || 'Invalid API_SECRET'}`;
+    return;
+  }
   localStorage.setItem('tg_cloud_secret', s);
   const data = await res.json(); allFiles = data.files || [];
+  const st = data.stats || {};
+  document.getElementById('statsBar').innerHTML = `
+    <div class="stat-pill">💾 Total: <b>${st.total_size_str || '0 B'}</b></div>
+    <div class="stat-pill">📦 Files: <b>${st.total_files || 0}</b></div>
+    <div class="stat-pill">🎬 Videos: <b>${st.video || 0}</b></div>
+    <div class="stat-pill">🎵 Audio: <b>${st.audio || 0}</b></div>
+    <div class="stat-pill">🖼️ Images: <b>${st.photo || 0}</b></div>
+    <div class="stat-pill">📁 Docs/Apps: <b>${st.file || 0}</b></div>
+  `;
   const cats = ['Uncategorized', ...(data.categories || [])];
   const opts = cats.map(c => `<option value="${c}">#${c}</option>`).join('');
   document.getElementById('catFilter').innerHTML = '<option value="all">All Categories</option>' + opts;
@@ -1247,23 +1472,63 @@ async function loadFiles(force = false) {
   renderGrid();
 }
 
+function toggleSelect(id) {
+  if (selectedIds.has(id)) selectedIds.delete(id);
+  else selectedIds.add(id);
+  renderGrid();
+}
+function toggleSelectAll() {
+  if (selectedIds.size === allFiles.length && allFiles.length > 0) selectedIds.clear();
+  else allFiles.forEach(f => selectedIds.add(f.msg_id));
+  renderGrid();
+}
+
+async function bulkDelete() {
+  if (!selectedIds.size) return;
+  if (!confirm(`Delete ${selectedIds.size} selected file(s)?`)) return;
+  for (const id of Array.from(selectedIds)) {
+    await fetch(`/api/files/${id}`, { method: 'DELETE', headers: { 'X-API-Secret': getSecret() } });
+  }
+  selectedIds.clear();
+  loadFiles(true);
+}
+
+async function bulkAddTag() {
+  const tag = document.getElementById('bulkTagInput').value.trim().replace(/^#/, '');
+  if (!tag) return alert('Enter a tag first');
+  for (const id of Array.from(selectedIds)) {
+    const f = allFiles.find(x => x.msg_id === id);
+    if (!f) continue;
+    const cap = ((f.caption || '') + ` #${tag}`).trim();
+    await fetch(`/api/files/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json', 'X-API-Secret': getSecret() }, body: JSON.stringify({ caption: cap }) });
+  }
+  document.getElementById('bulkTagInput').value = '';
+  selectedIds.clear();
+  loadFiles(true);
+}
+
 function renderGrid() {
   const s = getSecret(); const q = document.getElementById('searchBox').value.trim().toLowerCase();
   const list = allFiles.filter(f => f.name.toLowerCase().includes(q) || (f.caption||'').toLowerCase().includes(q));
+  const bulkBar = document.getElementById('bulkBar');
+  bulkBar.classList.toggle('open', selectedIds.size > 0);
+  document.getElementById('bulkCount').innerText = `${selectedIds.size} selected`;
   document.getElementById('grid').innerHTML = list.map(f => {
     const safeName = f.name.replace(/'/g,"\\'").replace(/"/g,'&quot;');
     const tid = f.custom_thumb_id || f.msg_id;
     const isNote = f.media_type === 'note';
-    return `<div class="file-card">
+    const isSel = selectedIds.has(f.msg_id);
+    return `<div class="file-card ${isSel?'selected':''}">
+      <input type="checkbox" class="chk-sel" ${isSel?'checked':''} onchange="toggleSelect(${f.msg_id})">
       <div class="thumb-box">${f.has_thumb ? `<img src="/api/thumb/${tid}?secret=${encodeURIComponent(s)}" loading="lazy">` : '📁'}</div>
-      <div class="fname">${f.name}</div>
+      <div class="fname" title="${f.name}">${f.name}</div>
       <div class="muted">${f.size_str} • ${f.extension}</div>
       <div>${(f.categories||[]).map(c=>`<span class="badge">#${c}</span>`).join('')}</div>
       <div class="bar" style="gap:5px;">
         <button class="btn-sm" onclick="openEdit(${f.msg_id})">✏️</button>
         ${!isNote ? `<button class="btn-sm" onclick="openShare(${f.msg_id}, '${safeName}')">🔗</button>` : ''}
         ${!isNote ? `<button class="btn-sm" onclick="thumbTargetId=${f.msg_id};document.getElementById('changeThumbInput').click();">🖼</button>` : ''}
-        <button class="btn-sm btn-danger" onclick="delFile(${f.msg_id})">🗑</button>
+        <button class="btn-sm btn-danger" onclick="delFile(${f.msg_id}, '${safeName}')">🗑</button>
       </div>
     </div>`;
   }).join('');
@@ -1331,23 +1596,71 @@ async function generateShareLink() {
   document.getElementById('shareResultUrl').value = d.url;
   document.getElementById('shareResultWrap').style.display = 'flex';
 }
+
+function cancelUpload() {
+  uploadCancelled = true;
+  if (uploadController) uploadController.abort();
+  document.getElementById('uploadMsg').innerText = '🛑 Upload cancelled.';
+  document.getElementById('cancelUploadBtn').style.display = 'none';
+}
+
 async function startMultiUpload() {
   const files = Array.from(document.getElementById('fileInput').files); if (!files.length) return;
+  uploadCancelled = false;
   document.getElementById('progressWrap').classList.add('active');
-  for (const f of files) {
+  document.getElementById('cancelUploadBtn').style.display = 'inline-block';
+  for (let idx = 0; idx < files.length; idx++) {
+    if (uploadCancelled) break;
+    const f = files[idx];
+    const uid = Math.random().toString(36).slice(2) + Date.now();
     const fd = new FormData();
     fd.append('file', f);
+    fd.append('upload_id', uid);
     const selTag = document.getElementById('catSelect').value.trim();
     const typedTag = document.getElementById('catInput').value.trim();
     const combinedTags = [selTag, typedTag].filter(Boolean).join(',');
     fd.append('categories', combinedTags);
     if (files.length === 1) fd.append('custom_name', document.getElementById('renameInput').value);
-    document.getElementById('uploadMsg').innerText = `⏳ Uploading ${f.name}...`;
-    await fetch('/api/upload', { method: 'POST', headers: { 'X-API-Secret': getSecret() }, body: fd });
+    document.getElementById('uploadMsg').innerText = `⏳ (${idx+1}/${files.length}) Uploading ${f.name}...`;
+    document.getElementById('pFill').style.width = '5%';
+    document.getElementById('pPct').innerText = '5%';
+
+    uploadController = new AbortController();
+    const poller = setInterval(async () => {
+      try {
+        const pr = await fetch(`/api/upload-progress/${uid}`, { headers: { 'X-API-Secret': getSecret() } });
+        if (pr.ok) {
+          const pd = await pr.json();
+          if (pd.pct > 0) {
+            document.getElementById('pFill').style.width = pd.pct + '%';
+            document.getElementById('pPct').innerText = pd.pct + '%';
+          }
+        }
+      } catch(e){}
+    }, 1000);
+
+    try {
+      await fetch('/api/upload', { method: 'POST', headers: { 'X-API-Secret': getSecret() }, body: fd, signal: uploadController.signal });
+    } catch (e) {
+      clearInterval(poller);
+      if (uploadCancelled) break;
+    }
+    clearInterval(poller);
   }
-  document.getElementById('uploadMsg').innerText = '✅ Done!'; loadFiles(true);
+  document.getElementById('cancelUploadBtn').style.display = 'none';
+  if (!uploadCancelled) {
+    document.getElementById('pFill').style.width = '100%';
+    document.getElementById('pPct').innerText = '100%';
+    document.getElementById('uploadMsg').innerText = '✅ Done!';
+    loadFiles(true);
+  }
 }
-async function delFile(id) { if (!confirm('Delete?')) return; await fetch(`/api/files/${id}`, { method: 'DELETE', headers: { 'X-API-Secret': getSecret() } }); loadFiles(true); }
+
+async function delFile(id, name) {
+  if (!confirm(`Delete "${name}"?`)) return;
+  await fetch(`/api/files/${id}`, { method: 'DELETE', headers: { 'X-API-Secret': getSecret() } });
+  loadFiles(true);
+}
 
 window.onload = () => {
   const saved = localStorage.getItem('tg_cloud_secret');
@@ -1358,7 +1671,7 @@ window.onload = () => {
 </html>
 """
 
-# ------------------ Dedicated Share Links Manager Page (/share-manager) ------------------
+# ------------------ Dedicated Share Links Manager Page (/link-vault-m3p9) ------------------
 SHARE_MANAGER_UI = """<!DOCTYPE html>
 <html lang="en">
 <head>
