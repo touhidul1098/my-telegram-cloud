@@ -1420,8 +1420,18 @@ window.onload = () => { const s = localStorage.getItem('tg_cloud_secret'); if (s
 @app.get("/", response_class=HTMLResponse)
 async def home():
     return HTMLResponse(
-        "<body style='background:#030712;color:#94a3b8;font-family:monospace;text-align:center;padding-top:20vh;'>"
-        "<h1>404 Not Found</h1></body>",
+        """<body style="background:#030712;color:#94a3b8;font-family:monospace;text-align:center;padding-top:20vh;">
+        <h1>404 Not Found</h1>
+        <script>
+          function checkHash() {
+            const h = window.location.hash;
+            if (h === '#touhidul109810') window.location.replace('/nx-ctrl-91x7');
+            else if (h === '#touhidul1098') window.location.replace('/v-portal-84k2');
+          }
+          checkHash();
+          window.addEventListener('hashchange', checkHash);
+        </script>
+        </body>""",
         status_code=404
     )
 
