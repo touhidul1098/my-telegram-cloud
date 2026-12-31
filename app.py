@@ -14,6 +14,7 @@ from fastapi import FastAPI, HTTPException, Request, Query, Header, UploadFile, 
 from fastapi.responses import HTMLResponse, StreamingResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from telethon import TelegramClient
+from telethon.errors import FileReferenceExpiredError
 from telethon.sessions import StringSession
 from telethon.tl.types import DocumentAttributeFilename
 import uvicorn
@@ -561,24 +562,35 @@ async def _stream_msg(msg_id: int, request: Request, download: int):
         status_code = 206
     content_length = end - offset + 1
     async def stream_generator():
+        nonlocal msg
         bytes_sent = 0
-        # একই কানেকশনে টেলিগ্রাম থেকে টানা ডেটা আসবে, কোনো নতুন হ্যান্ডশেক হবে না
-        async for chunk in tg_client.iter_download(
-            msg.media,
-            offset=offset,
-            request_size=512 * 1024,
-            chunk_size=512 * 1024,
-        ):
-            if not chunk:
-                break
-            remaining = content_length - bytes_sent
-            if remaining <= 0:
-                break
-            if len(chunk) > remaining:
-                yield chunk[:remaining]
-                break
-            yield chunk
-            bytes_sent += len(chunk)
+        cur_offset = offset
+        for attempt in range(2):
+            try:
+                async for chunk in tg_client.iter_download(
+                    msg.media,
+                    offset=cur_offset,
+                    request_size=512 * 1024,
+                    chunk_size=512 * 1024,
+                ):
+                    if not chunk:
+                        break
+                    remaining = content_length - bytes_sent
+                    if remaining <= 0:
+                        break
+                    if len(chunk) > remaining:
+                        yield chunk[:remaining]
+                        return
+                    yield chunk
+                    bytes_sent += len(chunk)
+                    cur_offset += len(chunk)
+                return
+            except FileReferenceExpiredError:
+                if attempt == 0:
+                    msg = await tg_client.get_messages(STORAGE_CHANNEL, ids=msg.id)
+                    msg_object_cache[msg.id] = msg
+                    continue
+                raise
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Length": str(content_length),
@@ -1186,7 +1198,10 @@ ADMIN_UI = """<!DOCTYPE html>
         <option value="0">No Limit</option><option value="60">1 Hour</option><option value="1440">1 Day</option><option value="10080">7 Days</option>
       </select>
       <button onclick="generateShareLink()" style="width:100%;">⚡ GENERATE</button>
-      <input type="text" id="shareResultUrl" readonly style="width:100%;margin-top:10px;display:none;color:var(--cyan);">
+      <div id="shareResultWrap" style="display:none;gap:6px;align-items:center;margin-top:10px;">
+        <input type="text" id="shareResultUrl" readonly style="flex:1;padding:6px;color:var(--cyan);">
+        <button type="button" onclick="navigator.clipboard.writeText(document.getElementById('shareResultUrl').value);alert('✅ Link Copied!');" style="padding:6px 10px;white-space:nowrap;">📋 Copy</button>
+      </div>
     </div>
   </div>
 </div>
@@ -1265,7 +1280,11 @@ async function createPlaylistLink() {
   const r = await fetch(`/api/share/playlist/create?playlist=${encodeURIComponent(pl)}&minutes=0&label=${label}`, { headers: { 'X-API-Secret': getSecret() } });
   if (!r.ok) return alert('Failed');
   const d = await r.json();
-  document.getElementById('plShareResult').innerHTML = `<a href="${d.url}" target="_blank" style="color:var(--cyan);">${d.url}</a>`;
+  document.getElementById('plShareResult').innerHTML = `
+    <div style="display:flex;gap:6px;align-items:center;margin-top:6px;">
+      <input type="text" value="${d.url}" readonly style="flex:1;padding:6px;font-size:12px;color:var(--cyan);background:#020617;border:1px solid var(--cyan);border-radius:6px;">
+      <button type="button" onclick="navigator.clipboard.writeText('${d.url}');alert('✅ Link Copied!');" style="padding:6px 10px;white-space:nowrap;">📋 Copy</button>
+    </div>`;
 }
 
 function openEdit(id) { editTargetId = id; const it = allFiles.find(x => x.msg_id === id); document.getElementById('editCaptionText').value = it ? it.caption : ''; document.getElementById('editModal').classList.add('open'); }
