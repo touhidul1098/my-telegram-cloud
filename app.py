@@ -73,9 +73,24 @@ TEXT_EXTS = {
 def invalidate_cache():
     channel_cache["ts"] = 0
 
-def verify_secret(secret: Optional[str]):
+# Brute-force Protection: ৫ বার ভুল পাসওয়ার্ড দিলে ১৫ মিনিটের জন্য IP ব্লক
+failed_attempts = {}  # ip -> {"count": int, "blocked_until": float}
+
+def verify_secret(secret: Optional[str], request: Optional[Request] = None):
+    ip = request.client.host if request and request.client else "unknown"
+    now = time.time()
+    rec = failed_attempts.get(ip, {"count": 0, "blocked_until": 0})
+    if now < rec["blocked_until"]:
+        mins_left = int((rec["blocked_until"] - now) // 60) + 1
+        raise HTTPException(status_code=429, detail=f"Too many wrong attempts. Try again in {mins_left} min.")
     if secret != API_SECRET:
+        rec["count"] += 1
+        if rec["count"] >= 5:
+            rec["blocked_until"] = now + 900  # 15 minutes
+            rec["count"] = 0
+        failed_attempts[ip] = rec
         raise HTTPException(status_code=401, detail="Invalid API_SECRET")
+    failed_attempts.pop(ip, None)
 
 def sign_share(lid: str, target: str, exp: int) -> str:
     payload = f"{lid}:{target}:{exp}".encode("utf-8")
@@ -587,7 +602,7 @@ async def _stream_msg(msg_id: int, request: Request, download: int):
                 return
             except FileReferenceExpiredError:
                 if attempt == 0:
-                    msg = await tg_client.get_messages(STORAGE_CHANNEL, ids=msg.id)
+                    msg = await tg_client.get_messages(CHANNEL_ID, ids=msg.id)
                     msg_object_cache[msg.id] = msg
                     continue
                 raise
@@ -804,7 +819,7 @@ VIEWER_UI = """<!DOCTYPE html>
 // Secret hash redirect to Admin Panel!
 function checkAdminHash() {
   if (window.location.hash === '#touhidul109810') {
-    window.location.href = '/admin';
+    window.location.href = '/nx-ctrl-91x7';
   }
 }
 checkAdminHash();
@@ -1108,7 +1123,7 @@ ADMIN_UI = """<!DOCTYPE html>
         <input type="password" id="secret" placeholder="Enter API_SECRET">
         <button class="pw-eye" onclick="togglePw()">👁</button>
       </div>
-      <a href="/" style="text-decoration:none;"><button type="button">👁 VIEWER</button></a>
+      <a href="/v-portal-84k2" style="text-decoration:none;"><button type="button">👁 VIEWER</button></a>
       <button onclick="loadFiles(false)">🔄 SYNC</button>
       <button onclick="toggleDrawer(true)" style="font-size:20px;padding:6px 12px;">☰</button>
     </div>
@@ -1148,7 +1163,7 @@ ADMIN_UI = """<!DOCTYPE html>
 
   <div class="drawer-sec">
     <h3>🔗 SHARE LINKS & PLAYLISTS</h3>
-    <a href="/share-manager" style="text-decoration:none;"><button style="width:100%; margin-bottom:10px;">📂 OPEN SHARE MANAGER PAGE</button></a>
+    <a href="/link-vault-m3p9" style="text-decoration:none;"><button style="width:100%; margin-bottom:10px;">📂 OPEN SHARE MANAGER PAGE</button></a>
     <select id="plShareSelect" style="width:100%; margin-bottom:8px;"><option value="Uncategorized">#Uncategorized</option></select>
     <input type="text" id="plShareLabel" placeholder="Recipient name (e.g. Rahim)" style="width:100%; margin-bottom:8px;">
     <button onclick="createPlaylistLink()" style="width:100%;">⚡ CREATE PLAYLIST SHARE LINK</button>
@@ -1367,7 +1382,7 @@ SHARE_MANAGER_UI = """<!DOCTYPE html>
     <div style="display:flex;gap:8px;align-items:center;">
       <input type="password" id="secret" placeholder="API_SECRET">
       <button onclick="loadLinks()">🔄 LOAD</button>
-      <a href="/admin" style="text-decoration:none;"><button>⬅ BACK TO ADMIN</button></a>
+      <a href="/nx-ctrl-91x7" style="text-decoration:none;"><button>⬅ BACK TO ADMIN</button></a>
     </div>
   </div>
   <div id="list"></div>
@@ -1404,17 +1419,24 @@ window.onload = () => { const s = localStorage.getItem('tg_cloud_secret'); if (s
 
 @app.get("/", response_class=HTMLResponse)
 async def home():
-    return VIEWER_UI
+    return HTMLResponse(
+        "<body style='background:#030712;color:#94a3b8;font-family:monospace;text-align:center;padding-top:20vh;'>"
+        "<h1>404 Not Found</h1></body>",
+        status_code=404
+    )
 
-@app.get("/view", response_class=HTMLResponse)
+# তোমার গোপন Viewer লিংক
+@app.get("/v-portal-84k2", response_class=HTMLResponse)
 async def view_alias():
     return VIEWER_UI
 
-@app.get("/admin", response_class=HTMLResponse)
+# তোমার গোপন Admin লিংক
+@app.get("/nx-ctrl-91x7", response_class=HTMLResponse)
 async def admin_panel():
     return ADMIN_UI
 
-@app.get("/share-manager", response_class=HTMLResponse)
+# তোমার গোপন Share Manager লিংক (সম্পূর্ণ ভিন্ন প্যাটার্ন)
+@app.get("/link-vault-m3p9", response_class=HTMLResponse)
 async def share_manager():
     return SHARE_MANAGER_UI
 
