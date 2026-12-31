@@ -1199,7 +1199,7 @@ ADMIN_UI = """<!DOCTYPE html>
       </select>
       <button onclick="generateShareLink()" style="width:100%;">⚡ GENERATE</button>
       <div id="shareResultWrap" style="display:none;gap:6px;align-items:center;margin-top:10px;">
-        <input type="text" id="shareResultUrl" readonly style="flex:1;padding:6px;color:var(--cyan);">
+        <input type="text" id="shareResultUrl" readonly style="flex:1;padding:6px;color:var(--cyan);background:#020617;border:1px solid var(--cyan);border-radius:6px;">
         <button type="button" onclick="navigator.clipboard.writeText(document.getElementById('shareResultUrl').value);alert('✅ Link Copied!');" style="padding:6px 10px;white-space:nowrap;">📋 Copy</button>
       </div>
     </div>
@@ -1299,13 +1299,22 @@ async function submitChangedThumb() {
   await fetch(`/api/thumb/${thumbTargetId}`, { method: 'POST', headers: { 'X-API-Secret': getSecret() }, body: fd });
   loadFiles(true);
 }
-function openShare(id, name) { shareTargetId = id; shareTargetName = name; document.getElementById('shareFileName').innerText = name; document.getElementById('shareResultUrl').style.display = 'none'; document.getElementById('shareModal').classList.add('open'); }
+function openShare(id, name) {
+  shareTargetId = id;
+  shareTargetName = name;
+  document.getElementById('shareFileName').innerText = name;
+  document.getElementById('shareResultWrap').style.display = 'none';
+  document.getElementById('shareModal').classList.add('open');
+}
 function closeShare() { document.getElementById('shareModal').classList.remove('open'); }
 async function generateShareLink() {
   const mins = document.getElementById('shareExpiry').value;
   const label = encodeURIComponent(document.getElementById('shareLabel').value.trim() || 'Unnamed');
   const r = await fetch(`/api/share/create?msg_id=${shareTargetId}&minutes=${mins}&label=${label}&file_name=${encodeURIComponent(shareTargetName)}`, { headers: { 'X-API-Secret': getSecret() } });
-  const d = await r.json(); const el = document.getElementById('shareResultUrl'); el.value = d.url; el.style.display = 'block';
+  if (!r.ok) return alert('❌ Failed to generate link');
+  const d = await r.json();
+  document.getElementById('shareResultUrl').value = d.url;
+  document.getElementById('shareResultWrap').style.display = 'flex';
 }
 async function startMultiUpload() {
   const files = Array.from(document.getElementById('fileInput').files); if (!files.length) return;
@@ -1366,7 +1375,7 @@ SHARE_MANAGER_UI = """<!DOCTYPE html>
 <script>
 const getS = () => document.getElementById('secret').value.trim();
 async function loadLinks() {
-  const r = await fetch('/api/files?media_type=all', { headers: { 'X-API-Secret': getS() } });
+  const r = await fetch('/api/files?media_type=all&force=1', { headers: { 'X-API-Secret': getS() } });
   if (!r.ok) return alert('Invalid API_SECRET');
   const d = await r.json(); const links = d.share_links || [];
   document.getElementById('list').innerHTML = links.length ? links.map(l => `
